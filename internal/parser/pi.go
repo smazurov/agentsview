@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -421,6 +422,14 @@ func primeParentSessionID(childPath, persistedPath string) string {
 	// basename can match the child's own file. A session is never its own parent.
 	if filepath.Clean(localSibling) != filepath.Clean(childPath) {
 		if headerID, ok := piSessionHeaderID(localSibling); ok && headerID != "" {
+			return headerID
+		}
+	}
+	// A pi-subagents child records its parent's absolute path, which names
+	// the host that wrote it. The run directory locates the same transcript
+	// relative to the child, so a moved or hosted copy keeps the link.
+	if parent := piSubagentParentPath(childPath); parent != "" && filepath.Base(parent) == base {
+		if headerID, ok := piSessionHeaderID(parent); ok && headerID != "" {
 			return headerID
 		}
 	}
@@ -949,6 +958,17 @@ func ompTranscriptSessionID(path string) string {
 // <parent>.jsonl. A delegated child's own children resolve to that child,
 // because the extension nests them below its session.jsonl stem.
 func piSubagentParentSessionID(childPath string) string {
+	parent := piSubagentParentPath(childPath)
+	if parent == "" {
+		return ""
+	}
+	return parentTranscriptSessionID(parent)
+}
+
+// piSubagentParentPath returns <parent>.jsonl for a pi-subagents child at
+// <parent>/<runId>/run-N/session.jsonl, or "" when childPath does not have
+// that shape. It does not check that the parent exists.
+func piSubagentParentPath(childPath string) string {
 	if filepath.Base(childPath) != "session.jsonl" {
 		return ""
 	}
@@ -956,7 +976,41 @@ func piSubagentParentSessionID(childPath string) string {
 	if !isPiSubagentRunDir(filepath.Base(runDir)) {
 		return ""
 	}
-	return parentTranscriptSessionID(filepath.Dir(filepath.Dir(runDir)) + ".jsonl")
+	return filepath.Dir(filepath.Dir(runDir)) + ".jsonl"
+}
+
+// piLineageInputs returns the parent transcripts parsePiLikeSession opens to
+// resolve child's lineage: the /fork sibling named by the header's
+// parentSession, and the pi-subagents parent above a run-N directory. Raw
+// capture carries them beside the child. Missing, non-regular, and out-of-root
+// candidates are left out; parsing then falls back the same way it does when
+// the parent is gone. A parentSession that names another directory is left
+// out too: hosted derivation recomputes the plan inside a materialized tree,
+// where that absolute path names the capturing host and cannot match.
+func piLineageInputs(root, child string) []string {
+	var candidates []string
+	if header, ok := piSessionHeader(child); ok && gjson.Get(header, "branchedFrom").Str == "" {
+		if parent := gjson.Get(header, "parentSession").Str; parent != "" {
+			candidates = append(candidates,
+				filepath.Join(filepath.Dir(child), piPersistedPathBase(parent)))
+		}
+	}
+	if parent := piSubagentParentPath(child); parent != "" {
+		candidates = append(candidates, parent)
+	}
+	var inputs []string
+	for _, candidate := range candidates {
+		candidate = filepath.Clean(candidate)
+		if candidate == filepath.Clean(child) || slices.Contains(inputs, candidate) ||
+			!isPiSourcePathAtAnyDepth(root, candidate) {
+			continue
+		}
+		if info, err := os.Lstat(candidate); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		inputs = append(inputs, candidate)
+	}
+	return inputs
 }
 
 // isPiSubagentRunDir reports whether name is a pi-subagents attempt directory

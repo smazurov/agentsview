@@ -28,17 +28,74 @@ func (f piProviderFactory) Capabilities() Capabilities {
 
 func (f piProviderFactory) NewProvider(cfg ProviderConfig) Provider {
 	cfg = cfg.Clone()
-	return &piProvider{
+	provider := &piProvider{
 		Def:     cloneAgentDef(f.def),
 		Caps:    piProviderCapabilities(f.def.Type),
 		Config:  cfg,
 		sources: newPiSourceSet(f.def.Type, cfg.Roots),
 	}
+	if f.def.Type == AgentPi {
+		return &piRawCaptureProvider{provider}
+	}
+	return provider
 }
 
 type piProvider struct {
 	ProviderBase
 	sources JSONLSourceSet
+}
+
+// piRawCaptureProvider adds raw capture to native Pi. The other agents that
+// share Pi's format keep the plain provider until they opt in.
+type piRawCaptureProvider struct{ *piProvider }
+
+var (
+	_ StreamingRawCaptureSourceProvider = (*piRawCaptureProvider)(nil)
+	_ RawCaptureProvider                = (*piRawCaptureProvider)(nil)
+)
+
+// DiscoverRawCaptureSourcesEach exposes every discovered transcript as its
+// own physical raw source.
+func (p *piRawCaptureProvider) DiscoverRawCaptureSourcesEach(
+	ctx context.Context,
+	yield func(SourceRef) error,
+) (bool, error) {
+	err := p.DiscoverEach(withRawCaptureStreamingTraversal(ctx), yield)
+	return err == nil, err
+}
+
+// PlanRawCapture captures one transcript with the parent transcripts its
+// parse reads for lineage. Every entry is appendable: Pi appends to a session
+// as it runs, and a parent keeps growing after its children start.
+func (p *piRawCaptureProvider) PlanRawCapture(
+	ctx context.Context,
+	source SourceRef,
+) (RawCapturePlan, error) {
+	if err := ctx.Err(); err != nil {
+		return RawCapturePlan{}, err
+	}
+	src, ok := source.Opaque.(JSONLSource)
+	if !ok || src.Root == "" || src.Path == "" || isS3URI(src.Root) {
+		return RawCapturePlan{}, invalidRawCapturePlan("pi source is not a local discovered transcript")
+	}
+	if !isPiSourcePathAtAnyDepth(src.Root, src.Path) {
+		return RawCapturePlan{}, invalidRawCapturePlan("pi source is outside its configured root")
+	}
+	plan := RawCapturePlan{
+		ConfiguredRoot: src.Root, CaptureRoot: src.Root, SourceKey: source.Key,
+	}
+	for _, path := range append([]string{src.Path}, piLineageInputs(src.Root, src.Path)...) {
+		rel, err := filepath.Rel(src.Root, path)
+		if err != nil {
+			return RawCapturePlan{}, invalidRawCapturePlan(
+				"resolve pi capture input: %s", rawCaptureFilesystemError(err),
+			)
+		}
+		plan.Entries = append(plan.Entries, RawCaptureEntry{
+			Path: filepath.ToSlash(rel), LocalPath: path, Appendable: true,
+		})
+	}
+	return plan, nil
 }
 
 func (p *piProvider) Discover(ctx context.Context) ([]SourceRef, error) {
@@ -458,6 +515,13 @@ func piProviderCapabilities(agent AgentType) Capabilities {
 	caps.Source.StreamingDiscovery = CapabilitySupported
 	if agent == AgentPi || agent == AgentOMO || agent == AgentStepCode {
 		caps.Source.ChangedPathRelevance = CapabilitySupported
+	}
+	if agent == AgentPi {
+		caps.RawCapture = RawCaptureCapabilities{
+			Support: CapabilitySupported,
+			Shape:   RawCaptureShapeFiles,
+			Append:  RawCaptureAppendMany,
+		}
 	}
 	if agent == AgentPrimeAgent {
 		caps.Source.ForceReplaceOnParse = CapabilitySupported

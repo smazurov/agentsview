@@ -11,6 +11,13 @@ The latest release is
 
 **Improvements**
 
+- Hosted raw sync now uploads Pi sessions. `agentsview source raw backfill
+  --provider pi` and `agentsview source raw watch` capture each Pi transcript,
+  and a `/fork` or pi-subagents run also carries the parent transcript it
+  names, so the hosted server links it to its parent as a local archive does. A
+  fork whose parent sits in another project directory shows no parent on the
+  hosted server. Other agents that write Pi's format do not use raw sync yet.
+
 - `agentsview archive copy` creates a self-contained copy of a stopped archive
   for a throwaway preview instance, retaining history and usage caches while
   clearing host paths and connections. Recovery vaults are omitted.
