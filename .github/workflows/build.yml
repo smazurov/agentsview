@@ -1,11 +1,10 @@
-# Builds upstream agentsview main with this fork's patch branch applied on top,
+# Builds upstream agentsview main with the patch refs in PATCHES merged on top,
 # then publishes the image to this account's private GHCR package. The image
 # also carries the collector binary (/usr/local/bin/agentsview).
 #
-# Nothing is pushed back to Git: each run clones upstream main and cherry-picks
-# the patch, so upstream workflow changes never need a token that can write
-# workflows. Once upstream merges the patch, the cherry-pick drops it and the
-# build is plain upstream main.
+# Nothing is pushed back to Git: each run clones upstream main and merges the
+# patches, so upstream workflow changes never need a token that can write
+# workflows. A patch upstream has merged merges as a no-op; drop its line then.
 name: build
 
 on:
@@ -14,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: Rebuild even if this upstream/patch pair was already published
+        description: Rebuild even if this upstream/patches combination was already published
         type: boolean
         default: false
 
@@ -28,7 +27,10 @@ concurrency:
 
 env:
   UPSTREAM: https://github.com/kenn-io/agentsview.git
-  PATCH_BRANCH: feat/pi-raw-capture
+  # Merged in order onto upstream main, one "repository ref" per line.
+  PATCHES: |
+    https://github.com/kenn-io/agentsview.git refs/pull/2618/head
+    ${{ github.server_url }}/${{ github.repository }}.git feat/hosted-pricing-refresh
   IMAGE: ghcr.io/${{ github.repository_owner }}/agentsview
 
 jobs:
@@ -36,7 +38,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Assemble upstream main plus patch
+      - name: Assemble upstream main plus patches
         id: src
         run: |
           set -euo pipefail
@@ -44,12 +46,20 @@ jobs:
           cd src
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch --filter=blob:none "https://github.com/${GITHUB_REPOSITORY}.git" "$PATCH_BRANCH:patch"
           upstream_sha=$(git rev-parse --short=12 HEAD)
-          patch_sha=$(git rev-parse --short=12 patch)
-          base=$(git merge-base HEAD patch)
-          git cherry-pick --empty=drop "$base..patch"
-          applied=$(git rev-list --count "$upstream_sha..HEAD")
+          heads=""
+          i=0
+          while read -r repo ref; do
+            [ -n "$repo" ] || continue
+            i=$((i + 1))
+            git fetch --filter=blob:none "$repo" "$ref:patch-$i"
+            sha=$(git rev-parse --short=12 "patch-$i")
+            git merge --no-edit -m "Merge $ref ($sha)" "patch-$i"
+            heads="$heads $sha"
+            echo "patch $i: $repo $ref @ $sha" >> "$GITHUB_STEP_SUMMARY"
+          done <<< "$PATCHES"
+          patch_sha=$(printf '%s' "$heads" | sha256sum | cut -c1-12)
+          applied=$(git rev-list --count --no-merges "$upstream_sha..HEAD")
           version="$(git describe --tags --always --match 'v*' "$upstream_sha")-hl"
           {
             echo "key=u${upstream_sha}-p${patch_sha}"
@@ -57,7 +67,7 @@ jobs:
             echo "commit=$(git rev-parse HEAD)"
             echo "applied=$applied"
           } >> "$GITHUB_OUTPUT"
-          echo "upstream $upstream_sha + patch $patch_sha ($applied commit(s) applied) -> $version" >> "$GITHUB_STEP_SUMMARY"
+          echo "upstream $upstream_sha + patches $patch_sha ($applied commit(s) applied) -> $version" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: docker/login-action@v3
         with:
