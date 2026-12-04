@@ -1,10 +1,6 @@
-# Builds upstream agentsview main with the patch refs in PATCHES merged on top,
-# then publishes the image to this account's private GHCR package. The image
-# also carries the collector binary (/usr/local/bin/agentsview).
-#
-# Nothing is pushed back to Git: each run clones upstream main and merges the
-# patches, so upstream workflow changes never need a token that can write
-# workflows. A patch upstream has merged merges as a no-op; drop its line then.
+# Builds a pinned upstream agentsview commit and publishes it to this account's
+# private GHCR package. The image also carries the collector binary
+# (/usr/local/bin/agentsview). No patches are merged during the build.
 name: build
 
 on:
@@ -13,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: Rebuild even if this upstream/patches combination was already published
+        description: Rebuild even if this commit was already published
         type: boolean
         default: false
 
@@ -27,10 +23,8 @@ concurrency:
 
 env:
   UPSTREAM: https://github.com/kenn-io/agentsview.git
-  # Merged in order onto upstream main, one "repository ref" per line.
-  PATCHES: |
-    https://github.com/kenn-io/agentsview.git refs/pull/2618/head
-    ${{ github.server_url }}/${{ github.repository }}.git feat/hosted-pricing-refresh
+  # PR #2618 adds hosted Pi capture and already includes the pricing fix (#3473).
+  SOURCE_COMMIT: 72d9e003f5010c31427eaf02aff4069d502ed85b
   IMAGE: ghcr.io/${{ github.repository_owner }}/agentsview
 
 jobs:
@@ -38,36 +32,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Assemble upstream main plus patches
+      - name: Check out pinned upstream commit
         id: src
         run: |
           set -euo pipefail
-          git clone --filter=blob:none "$UPSTREAM" src
+          git clone --filter=blob:none --no-checkout "$UPSTREAM" src
           cd src
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          upstream_sha=$(git rev-parse --short=12 HEAD)
-          heads=""
-          i=0
-          while read -r repo ref; do
-            [ -n "$repo" ] || continue
-            i=$((i + 1))
-            git fetch --filter=blob:none "$repo" "$ref:patch-$i"
-            sha=$(git rev-parse --short=12 "patch-$i")
-            git merge --no-edit -m "Merge $ref ($sha)" "patch-$i"
-            heads="$heads $sha"
-            echo "patch $i: $repo $ref @ $sha" >> "$GITHUB_STEP_SUMMARY"
-          done <<< "$PATCHES"
-          patch_sha=$(printf '%s' "$heads" | sha256sum | cut -c1-12)
-          applied=$(git rev-list --count --no-merges "$upstream_sha..HEAD")
-          version="$(git describe --tags --always --match 'v*' "$upstream_sha")-hl"
+          git fetch --filter=blob:none origin "$SOURCE_COMMIT"
+          git checkout --detach FETCH_HEAD
+          commit=$(git rev-parse HEAD)
+          version="$(git describe --tags --always --match 'v*')-hl"
           {
-            echo "key=u${upstream_sha}-p${patch_sha}"
+            echo "key=sha-$commit"
             echo "version=$version"
-            echo "commit=$(git rev-parse HEAD)"
-            echo "applied=$applied"
+            echo "commit=$commit"
           } >> "$GITHUB_OUTPUT"
-          echo "upstream $upstream_sha + patches $patch_sha ($applied commit(s) applied) -> $version" >> "$GITHUB_STEP_SUMMARY"
+          echo "Source: $commit ($version)" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: docker/login-action@v3
         with:
