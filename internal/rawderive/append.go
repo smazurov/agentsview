@@ -24,6 +24,7 @@ type appendCache struct {
 	mu    sync.Mutex
 	last  *appendCheckpoint
 	older []*appendCheckpoint
+	warm  *ParsedManifest
 }
 type appendCheckpoint struct {
 	manifest rawsync.CanonicalManifest
@@ -119,9 +120,22 @@ func (c *appendCache) lookup(m rawsync.CanonicalManifest) *appendCheckpoint {
 	return nil
 }
 
+// Join mutates the base. A concurrent reader must restore the immutable
+// compressed frames rather than share the same mutable parser state.
+func (c *appendCache) take(cp *appendCheckpoint) *ParsedManifest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.last != cp {
+		return nil
+	}
+	base := c.warm
+	c.warm = nil
+	return base
+}
+
 // Multiple active sources share the original compressed byte budget.
 // Limit the number of manifests separately, including oversized markers.
-func (c *appendCache) store(m rawsync.CanonicalManifest, next *appendCheckpoint) {
+func (c *appendCache) publish(m rawsync.CanonicalManifest, next *appendCheckpoint, warm *ParsedManifest) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	remaining := 16 << 20
@@ -139,7 +153,7 @@ func (c *appendCache) store(m rawsync.CanonicalManifest, next *appendCheckpoint)
 			break
 		}
 	}
-	c.last, c.older = next, keep
+	c.last, c.older, c.warm = next, keep, warm
 }
 
 type checkpointBuffer struct{ bytes.Buffer }
@@ -159,23 +173,73 @@ func boundedProof(p *parser.HostedAppendProof) bool {
 	return err == nil && len(data) <= 256<<10
 }
 
-func makeCheckpoint(m rawsync.CanonicalManifest, version string, p ParsedManifest) *appendCheckpoint {
+// Each frame stores compressed and uncompressed lengths. Bound the whole
+// chain, including the one-shot corrections needed for a cold replay.
+const checkpointFrames = 16
+
+func checkpointSize(data []byte) (int, int, bool) {
+	count, total := 0, 0
+	for len(data) > 0 {
+		if len(data) < 8 || count >= checkpointFrames {
+			return 0, 0, false
+		}
+		n := int(binary.BigEndian.Uint32(data))
+		wire := int(binary.BigEndian.Uint32(data[4:]))
+		if n <= 0 || n > len(data)-8 || wire <= 0 || wire > checkpointWireLimit-total {
+			return 0, 0, false
+		}
+		data = data[8+n:]
+		total += wire
+		count++
+	}
+	return count, total, true
+}
+
+func makeCheckpoint(m rawsync.CanonicalManifest, version string, p ParsedManifest, prior []byte) *appendCheckpoint {
 	if !boundedProof(p.proof) || len(m.CanonicalJSON) > 1<<20 {
 		return nil
 	}
+	_, used, ok := checkpointSize(prior)
+	if !ok {
+		return nil
+	}
 	var b checkpointBuffer
+	b.Write(make([]byte, 8))
 	z, _ := flate.NewWriter(&b, flate.BestSpeed)
-	err := encodeParserOutcome(&parserOutputWriter{dst: z, remaining: checkpointWireLimit}, p)
+	w := &parserOutputWriter{dst: z, remaining: int64(checkpointWireLimit - used)}
+	err := encodeParserOutcome(w, p)
 	closeErr := z.Close()
-	if errors.Is(err, ErrSizeLimit) || errors.Is(closeErr, ErrSizeLimit) {
-		// Remember only the manifest. An append keeps the incompressible
-		// prefix, so retrying compression on each revision wastes CPU.
+	if errors.Is(err, ErrSizeLimit) || errors.Is(closeErr, ErrSizeLimit) || b.Len()+len(prior) > 16<<20 {
 		return &appendCheckpoint{manifest: m, version: version}
 	}
 	if err != nil || closeErr != nil {
 		return nil
 	}
-	return &appendCheckpoint{m, version, *p.proof, b.Bytes()}
+	binary.BigEndian.PutUint32(b.Bytes(), uint32(b.Len()-8))
+	binary.BigEndian.PutUint32(b.Bytes()[4:], uint32(checkpointWireLimit-used-int(w.remaining)))
+	return &appendCheckpoint{m, version, *p.proof, slices.Concat(prior, b.Bytes())}
+}
+
+func (c *appendCheckpoint) replay(ctx context.Context) (ParsedManifest, bool) {
+	var base ParsedManifest
+	for data := c.data; len(data) > 0; {
+		n := int(binary.BigEndian.Uint32(data))
+		wire := int(binary.BigEndian.Uint32(data[4:]))
+		r := flate.NewReader(bytes.NewReader(data[8 : 8+n]))
+		limited := &io.LimitedReader{R: r, N: int64(wire) + 1}
+		parsed, err := decodeParserOutcome(limited)
+		closeErr := r.Close()
+		if err != nil || closeErr != nil || limited.N != 1 || parsed.proof == nil || len(parsed.Outcome.Results) != 1 {
+			return ParsedManifest{}, false
+		}
+		if base.proof == nil {
+			base = parsed
+		} else if !parser.HostedAppends(c.manifest.Manifest.Provider).Join(ctx, &base.Outcome.Results[0].Result, parsed.Outcome.Results[0].Result, *parsed.proof) {
+			return ParsedManifest{}, false
+		}
+		data = data[8+n:]
+	}
+	return base, base.proof != nil
 }
 
 type appendStatus uint8
@@ -225,14 +289,34 @@ func (w *Worker) tryAppend(ctx context.Context, m rawsync.CanonicalManifest, ver
 	if parseErr != nil || delta.proof == nil || len(delta.Outcome.Results) != 1 {
 		return ParsedManifest{}, appendRejected, ctx.Err()
 	}
-	reader := flate.NewReader(bytes.NewReader(c.data))
-	defer reader.Close()
-	base, err := decodeParserOutcome(io.LimitReader(reader, checkpointWireLimit+1))
-	if err != nil || len(base.Outcome.Results) != 1 || !parser.HostedAppends(m.Manifest.Provider).Join(ctx, &base.Outcome.Results[0].Result, delta.Outcome.Results[0].Result, *delta.proof) {
+	frames, _, valid := checkpointSize(c.data)
+	if !valid || frames == 0 {
+		return ParsedManifest{}, appendRejected, nil
+	}
+	// Save the suffix before Join changes ordinals or consumes tool updates.
+	var next *appendCheckpoint
+	if frames < checkpointFrames {
+		next = makeCheckpoint(m, version, delta, c.data)
+	}
+	var base ParsedManifest
+	if warm := w.appends.take(c); warm != nil {
+		base = *warm
+	} else {
+		var ok bool
+		base, ok = c.replay(ctx)
+		if !ok {
+			return ParsedManifest{}, appendRejected, ctx.Err()
+		}
+	}
+	if !parser.HostedAppends(m.Manifest.Provider).Join(ctx, &base.Outcome.Results[0].Result, delta.Outcome.Results[0].Result, *delta.proof) {
 		return ParsedManifest{}, appendRejected, ctx.Err()
 	}
 	base.proof = delta.proof
 	parser.RefreshHostedProof(m.Manifest.Provider, base.proof, base.Outcome.Results[0].Result)
+	if next != nil && next.data != nil && boundedProof(base.proof) {
+		next.proof = *base.proof
+		base.checkpoint = next
+	}
 	return base, appendHit, nil
 }
 
@@ -243,7 +327,7 @@ type CheckpointProjection interface {
 	ProjectWithCheckpoint(context.Context, JobLease, rawsync.CanonicalManifest, ParsedManifest, []byte) error
 }
 
-const checkpointFormat = 2
+const checkpointFormat = 3
 
 type checkpointHeader struct {
 	Format     int

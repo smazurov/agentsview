@@ -16,7 +16,7 @@ import (
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/ingest"
-	"go.kenn.io/agentsview/internal/parser"
+
 	"go.kenn.io/agentsview/internal/rawderive"
 	"go.kenn.io/agentsview/internal/rawsync"
 )
@@ -107,6 +107,7 @@ type messagePrefix struct {
 	count    int
 	revision string
 	usage    int
+	messages []db.Message
 }
 
 // Gob assigns process-global type IDs on first encoding. Register the
@@ -143,10 +144,14 @@ func fingerprintMessages(messages []db.Message, prefix int) ([]byte, []byte, err
 	return h.Sum(binary.BigEndian.AppendUint64([]byte{0}, uint64(len(messages)))), digest, nil
 }
 
-func encodeRevision(ctx context.Context, tx *sql.Tx, p ingest.PreparedSession, previous rawBranch, version string, full []byte) ([]byte, []byte, messagePrefix, error) {
+func encodeRevision(ctx context.Context, tx *sql.Tx, p ingest.PreparedSession, previous rawBranch, version string) ([]byte, []byte, messagePrefix, error) {
 	var prefix messagePrefix
-	if parser.HostedAppends(parser.AgentType(p.Session.Agent)) == nil || len(p.Messages) == 0 {
-		return full, nil, prefix, nil
+	full := func(digest []byte) ([]byte, []byte, messagePrefix, error) {
+		data, err := encodeRawPayload(p)
+		return data, digest, prefix, err
+	}
+	if len(p.Messages) == 0 {
+		return full(nil)
 	}
 	var prior []byte
 	if previous.Active && previous.Version == version && previous.CapturedSession == rawRevisionID(previous.Group, previous.Revision) && len(previous.Session) == len("raw-row-")+64 {
@@ -175,7 +180,7 @@ func encodeRevision(ctx context.Context, tx *sql.Tx, p ingest.PreparedSession, p
 	}
 	fingerprint = append(binary.BigEndian.AppendUint64(fingerprint, uint64(len(p.UsageEvents))), usageDigest...)
 	if digest == nil || !bytes.Equal(prior[9:messageEnd], digest) {
-		return full, fingerprint, prefix, nil
+		return full(fingerprint)
 	}
 	usage := int(binary.BigEndian.Uint64(prior[messageEnd:]))
 	if usage >= 0 && usage <= len(p.UsageEvents) {
@@ -188,7 +193,10 @@ func encodeRevision(ctx context.Context, tx *sql.Tx, p ingest.PreparedSession, p
 		}
 	}
 	if prior[0] == maxDeltaDepth {
-		return full, fingerprint, prefix, nil
+		return full(fingerprint)
+	}
+	if prefix.count > 0 {
+		prefix.messages = p.Messages[:n:n]
 	}
 	p.Messages = p.Messages[n:]
 	tail, err := encodeRawPayload(p)
@@ -321,7 +329,7 @@ func (s *RawProjectionStore) tryRawAppend(ctx context.Context, tx *sql.Tx, group
 	if err != nil || !eligible {
 		return nil, err
 	}
-	p, err := loadRawPayloadBytes(ctx, tx, b.Session, fresh[b.Session])
+	p, err := loadRawAppendPayload(ctx, tx, b.Session, fresh[b.Session], prefix.messages)
 	if err != nil {
 		return nil, err
 	}
@@ -422,3 +430,7 @@ func retainRawFacts(ctx context.Context, tx *sql.Tx, table, id string, p *ingest
 	}
 	return true, nil
 }
+
+// BorrowsParsedManifest allows the worker to reuse its last parsed result.
+// Projection converts parser input into independently owned database rows.
+func (*RawProjectionStore) BorrowsParsedManifest() {}

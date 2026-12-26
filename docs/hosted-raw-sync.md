@@ -307,20 +307,25 @@ depends on the provider.
 - Codex needs a single uncompressed rollout and a resumable cursor. An
   unchanged session index can accompany it. Tool calls, results and usage
   events can resume, including usage for an earlier assistant message.
-- Pi needs one V2 transcript with a linear chain of entry IDs. Tool results
+- Pi, Oh My Pi, OMO, StepCode and Prime Agent need one V2 transcript
+  with a linear chain of entry IDs. Tool results
   and custom metadata retain the last visible conversation parent.
 
 Other providers, forks, rewrites, unsupported records and missing or damaged
 checkpoints use a full parse. The size limit applies to the whole capture.
 If the parser discovers a fork or unsupported record in the new objects,
 the worker starts a second sandbox for the full parse and saves a new
-checkpoint when eligible. Such updates can
-take longer than direct replay. Successful appends still decode the previous
-checkpoint and compress the updated result. The largest savings come from
-skipping unchanged source objects, especially large companion files.
+checkpoint when eligible. Such updates can take longer than direct replay.
+
+The PostgreSQL worker keeps one decoded result for its most recent
+eligible source. It consumes that result exclusively and compresses only
+the new records for a verified append. After a restart or cache miss, the
+worker decodes the base and applies saved changes in order. A checkpoint
+holds up to 16 compressed frames before the worker consolidates it.
+Earlier checkpoint formats trigger a full parse on first use.
 
 Each worker caches up to four sources in memory, sharing 16 MiB of
-compressed results. Each result is limited to 64 MiB before compression. If compression exceeds the limit,
+compressed results. Each chain is limited to 64 MiB before compression. If compression exceeds the limit,
 the worker remembers just the manifest and skips compression for subsequent
 appends while that entry remains in memory. A full archive that keeps tool
 images can also save up to eight source checkpoints per tenant in PostgreSQL.
@@ -334,7 +339,8 @@ prevent persistence. With the default policy, even one Read or Glob call
 makes the session depend on the in-memory cache. Changing the policy invalidates the checkpoint without
 retroactively erasing retained data.
 
-PostgreSQL compares the entire normalized message prefix before storing an
+For every provider, even after a full parse, PostgreSQL publication
+compares the entire normalized message prefix before storing an
 append as a reference to an earlier revision plus the new messages. After
 15 such references it writes a self-contained revision. Readers still see
 complete transcripts. Keep all retained revisions together when backing up

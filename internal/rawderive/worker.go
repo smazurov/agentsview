@@ -391,7 +391,11 @@ func (w *Worker) runPipeline(
 	}
 	// A rejected suffix can seed the next generation. An oversized
 	// prefix stays ineligible until its objects change or the cache turns over.
-	next := makeCheckpoint(manifest, lease.ProcessingVersion, parsed)
+	next := parsed.checkpoint
+	parsed.checkpoint = nil
+	if next == nil {
+		next = makeCheckpoint(manifest, lease.ProcessingVersion, parsed, nil)
+	}
 	if status == appendOversized {
 		next = &appendCheckpoint{manifest: manifest, version: lease.ProcessingVersion}
 	}
@@ -405,7 +409,12 @@ func (w *Worker) runPipeline(
 		return "projection", err
 	}
 	if primaryAppendEntry(manifest) >= 0 || manifest.Manifest.Kind == rawsync.ManifestTombstone {
-		w.appends.store(manifest, next)
+		// Only opt-in sinks borrow the result without retaining or modifying it.
+		var warm *ParsedManifest
+		if _, ok := w.Projection.(interface{ BorrowsParsedManifest() }); ok && next != nil && next.data != nil {
+			warm = &parsed
+		}
+		w.appends.publish(manifest, next, warm)
 	}
 	return "", nil
 }

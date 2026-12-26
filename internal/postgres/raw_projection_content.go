@@ -234,16 +234,26 @@ func rawContentRevision(p ingest.PreparedSession) (string, error) {
 	return rawJSONContentRevision(structure)
 }
 
+type rawJSONLength int64
+
+func (n *rawJSONLength) Write(b []byte) (int, error) {
+	*n += rawJSONLength(len(b))
+	return len(b), nil
+}
+
 func rawJSONContentRevision(structure any) (string, error) {
-	// Keep normalized-content-v1 bytes unchanged, but hash the encoded bytes
-	// directly instead of copying the complete result through string and []byte.
-	encoded, err := json.Marshal(structure, json.Deterministic(true), jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
-	if err != nil {
+	// normalized-content-v1 prefixes the canonical bytes with their length.
+	// Counting first preserves existing identities without buffering a transcript.
+	opts := []json.Options{json.Deterministic(true), jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true)}
+	var length rawJSONLength
+	if err := json.MarshalWrite(&length, structure, opts...); err != nil {
 		return "", err
 	}
 	h := newRawDigest("normalized-content-v1")
-	writeRawDigestLength(h, int64(len(encoded)))
-	h.Write(encoded)
+	writeRawDigestLength(h, int64(length))
+	if err := json.MarshalWrite(h, structure, opts...); err != nil {
+		return "", err
+	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 

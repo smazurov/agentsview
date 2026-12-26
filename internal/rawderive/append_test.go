@@ -93,7 +93,7 @@ func TestHostedCacheSeparatesSourcesAndRejectsLegacyProof(t *testing.T) {
 		ref := objectRefForBytes(t, []byte("abc"))
 		m := parserTestManifest(t, parser.AgentPi, "/root/"+name, []rawsync.Entry{{Path: name, Type: "file", Length: 3, Objects: []rawsync.ObjectRef{ref}}})
 		cp := &appendCheckpoint{manifest: m, version: "v1", proof: parser.HostedAppendProof{HashState: []byte("abc")}, data: []byte("compressed")}
-		cache.store(m, cp)
+		cache.publish(m, cp, nil)
 		return cp
 	}
 	a, b := makeEntry("a.jsonl"), makeEntry("b.jsonl")
@@ -101,11 +101,33 @@ func TestHostedCacheSeparatesSourcesAndRejectsLegacyProof(t *testing.T) {
 	require.Same(t, b, cache.lookup(b.manifest))
 	wire := a.marshal()
 	require.NotNil(t, restoreCheckpoint(wire, a.manifest.Identity))
-	legacy := bytes.Replace(wire, []byte(`"Format":2`), []byte(`"Format":1`), 1)
+	legacy := bytes.Replace(wire, []byte(`"Format":3`), []byte(`"Format":1`), 1)
 	sum := sha256.Sum256(legacy[32:])
 	copy(legacy, sum[:])
 	require.Nil(t, restoreCheckpoint(legacy, a.manifest.Identity))
-	cache.store(a.manifest, nil)
+	cache.publish(a.manifest, nil, nil)
 	require.Nil(t, cache.lookup(a.manifest))
 	require.Same(t, b, cache.lookup(b.manifest))
+}
+
+func TestCheckpointFrameLimits(t *testing.T) {
+	frame := []byte{0, 0, 0, 1, 0, 0, 0, 1, 0}
+	n, size, ok := checkpointSize(bytes.Repeat(frame, checkpointFrames))
+	require.True(t, ok)
+	require.Equal(t, checkpointFrames, n)
+	require.Equal(t, checkpointFrames, size)
+	for _, invalid := range [][]byte{frame[:7], frame[:8], bytes.Repeat(frame, checkpointFrames+1), append(bytes.Clone(frame), 0, 0, 0, 1, 4, 0, 0, 0, 0)} {
+		_, _, ok := checkpointSize(invalid)
+		require.False(t, ok)
+	}
+}
+
+func TestWarmCheckpointExclusiveOwnership(t *testing.T) {
+	var cache appendCache
+	cp := &appendCheckpoint{}
+	base := &ParsedManifest{}
+	cache.publish(cp.manifest, cp, base)
+	require.Nil(t, cache.take(&appendCheckpoint{}))
+	require.Same(t, base, cache.take(cp))
+	require.Nil(t, cache.take(cp))
 }

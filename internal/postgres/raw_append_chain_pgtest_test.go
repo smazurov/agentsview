@@ -14,7 +14,7 @@ import (
 )
 
 func TestRawProjectionAppendChain(t *testing.T) {
-	for _, agent := range []parser.AgentType{parser.AgentClaude, parser.AgentCodex, parser.AgentPi} {
+	for _, agent := range []parser.AgentType{parser.AgentClaude, parser.AgentCodex, parser.AgentPi, parser.AgentGemini, parser.AgentHermes} {
 		t.Run(string(agent), func(t *testing.T) { testRawProjectionAppendChain(t, agent) })
 	}
 }
@@ -43,7 +43,11 @@ func testRawProjectionAppendChain(t *testing.T, agent parser.AgentType) {
 		if i == 0 {
 			saved, err := f.sink.LoadAppendCheckpoint(ctx, m)
 			require.NoError(t, err)
-			require.Equal(t, []byte("checkpoint"), saved)
+			if parser.HostedAppends(agent) == nil {
+				require.Nil(t, saved)
+			} else {
+				require.Equal(t, []byte("checkpoint"), saved)
+			}
 		}
 		var id string
 		var data []byte

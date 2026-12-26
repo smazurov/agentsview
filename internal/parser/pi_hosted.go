@@ -8,11 +8,14 @@ import (
 	"go.kenn.io/agentsview/internal/timeutil"
 )
 
-type piAppend struct{ singleTranscript }
+type piAppend struct {
+	singleTranscript
+	plainIDs bool
+}
 
 // Pi links entries through metadata and tool results. The visible tree
 // bypasses these entries, so its last parent differs from the raw leaf.
-func (piAppend) Check(ctx context.Context, path string, r ParseResult, _ *HostedAppendProof) *HostedAppendProof {
+func (a piAppend) Check(ctx context.Context, path string, r ParseResult, _ *HostedAppendProof) *HostedAppendProof {
 	if !eligibleTranscript(r) {
 		return nil
 	}
@@ -33,7 +36,7 @@ func (piAppend) Check(ctx context.Context, path string, r ParseResult, _ *Hosted
 	for i := range r.Messages {
 		m := &r.Messages[i]
 		id, _, ok := strings.Cut(m.SourceUUID, "@")
-		if !ok || id == "" {
+		if ok == a.plainIDs || id == "" {
 			return nil
 		}
 		byID[id] = m
@@ -73,7 +76,7 @@ func (piAppend) Check(ctx context.Context, path string, r ParseResult, _ *Hosted
 	return scan.finish(p, &r.Session.File)
 }
 
-func (piAppend) Resume(ctx context.Context, path string, p HostedAppendProof) (ParseResult, *HostedAppendProof) {
+func (a piAppend) Resume(ctx context.Context, path string, p HostedAppendProof) (ParseResult, *HostedAppendProof) {
 	var r ParseResult
 	scan := openAppendStream(path, &p)
 	if scan == nil {
@@ -123,7 +126,9 @@ func (piAppend) Resume(ctx context.Context, path string, p HostedAppendProof) (P
 		if m.Timestamp.IsZero() || m.SourceUUID != id {
 			return r, nil
 		}
-		m.SourceUUID += "@" + timeutil.Format(m.Timestamp)
+		if !a.plainIDs {
+			m.SourceUUID += "@" + timeutil.Format(m.Timestamp)
+		}
 		r.Messages = append(r.Messages, m)
 		if role != "toolResult" {
 			p.Visible = m.SourceUUID
@@ -136,12 +141,12 @@ func (piAppend) Resume(ctx context.Context, path string, p HostedAppendProof) (P
 	return r, scan.finish(&p, &r.Session.File)
 }
 
-func (piAppend) Join(ctx context.Context, base *ParseResult, tail ParseResult, p HostedAppendProof) bool {
+func (a piAppend) Join(ctx context.Context, base *ParseResult, tail ParseResult, p HostedAppendProof) bool {
 	seen := map[string]bool{}
 	for _, set := range [][]ParsedMessage{base.Messages, tail.Messages} {
 		for _, m := range set {
 			id, _, ok := strings.Cut(m.SourceUUID, "@")
-			if !ok || seen[id] {
+			if ok == a.plainIDs || seen[id] {
 				return false
 			}
 			seen[id] = true

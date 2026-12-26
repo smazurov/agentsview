@@ -39,11 +39,12 @@ type HostedResumer interface {
 }
 
 func HostedAppends(agent AgentType) HostedAppender {
+	if IsPiRawCaptureAgent(agent) {
+		return piAppend{plainIDs: agent != AgentPi}
+	}
 	switch agent {
 	case AgentClaude:
 		return claudeAppend{}
-	case AgentPi:
-		return piAppend{}
 	case AgentCodex:
 		return codexAppend{}
 	}

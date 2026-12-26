@@ -269,11 +269,7 @@ func (s *RawProjectionStore) ProjectWithCheckpoint(ctx context.Context, lease ra
 		}
 		sessionID := rawRevisionID(group, revision)
 		branchID := rawDigest("branch-v1", group, source)
-		payload, err := encodeRawPayload(prepared)
-		if err != nil {
-			return err
-		}
-		stored, digest, prefix, err := encodeRevision(ctx, tx, prepared, previous, lease.ProcessingVersion, payload)
+		stored, digest, prefix, err := encodeRevision(ctx, tx, prepared, previous, lease.ProcessingVersion)
 		if err != nil {
 			return err
 		}
@@ -289,12 +285,12 @@ func (s *RawProjectionStore) ProjectWithCheckpoint(ctx context.Context, lease ra
 		// their stored payload and mutable derived state, except when a
 		// re-projected subagent supplies updated relationship provenance.
 		if count == 1 {
-			fresh[sessionID] = payload
+			fresh[sessionID] = stored
 			if prefix.count > 0 {
 				prefixes[sessionID] = prefix
 			}
 		} else {
-			provChanged, err := syncRawRelationshipProvenance(ctx, tx, sessionID, prepared, payload)
+			provChanged, err := syncRawRelationshipProvenance(ctx, tx, sessionID, prepared)
 			if err != nil {
 				return err
 			}
@@ -488,7 +484,7 @@ func rawCandidateSpawnTargets(messages []db.Message) []string {
 // Explicit child provenance (including conservative legacy Grok recoveries) is
 // never downgraded back to an inferred worker role.
 func syncRawRelationshipProvenance(
-	ctx context.Context, tx *sql.Tx, sessionID string, prepared ingest.PreparedSession, payload []byte,
+	ctx context.Context, tx *sql.Tx, sessionID string, prepared ingest.PreparedSession,
 ) (bool, error) {
 	inRel, inInferred, ok := prepared.Session.RelationshipProvenance()
 	if !ok || inRel != string(parser.RelSubagent) {
@@ -508,6 +504,10 @@ func syncRawRelationshipProvenance(
 	storedInferred := db.SessionRelationshipInferred(stored.Session)
 	if storedRel == inRel && (!storedInferred || inInferred) {
 		return false, nil
+	}
+	payload, err := encodeRawPayload(prepared)
+	if err != nil {
+		return false, err
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE raw_content_revisions SET payload=$2,message_fingerprint=NULL WHERE session_id=$1`, sessionID, payload,
@@ -533,6 +533,10 @@ func syncRawRelationshipProvenance(
 }
 
 func loadRawPayloadBytes(ctx context.Context, tx *sql.Tx, id string, payload []byte) (ingest.PreparedSession, error) {
+	return loadRawAppendPayload(ctx, tx, id, payload, nil)
+}
+
+func loadRawAppendPayload(ctx context.Context, tx *sql.Tx, id string, payload []byte, prefix []db.Message) (ingest.PreparedSession, error) {
 	var recency []byte
 	var err error
 	if payload == nil {
@@ -545,7 +549,19 @@ func loadRawPayloadBytes(ctx context.Context, tx *sql.Tx, id string, payload []b
 	}
 	// Fresh rows use the same gob representation and mutable overlays as
 	// retained rows; gob can change optional zero values during decoding.
-	p, err := decodeRevision(ctx, tx, id, payload)
+	// Only reuse the prefix verified against the previous immutable revision.
+	// Decode the suffix and metadata through gob so optional zero fields still
+	// match cold publication. Existing message rows need no second conversion.
+	var p ingest.PreparedSession
+	if prefix != nil {
+		const offset = len(deltaMarker) + len("raw-row-") + 64 + 8
+		p, err = decodeRawPayload(payload[offset:])
+		if err == nil {
+			p.Messages = append(prefix, p.Messages...)
+		}
+	} else {
+		p, err = decodeRevision(ctx, tx, id, payload)
+	}
 	if err != nil {
 		return p, err
 	}

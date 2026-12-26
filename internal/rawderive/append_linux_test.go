@@ -142,6 +142,10 @@ func TestHostedClaudeAppend(t *testing.T) {
 
 }
 
+type borrowingProjection struct{ projectionSinkFunc }
+
+func (borrowingProjection) BorrowsParsedManifest() {}
+
 func TestHostedNativeAppend(t *testing.T) {
 	p, err := NewSubprocessParser(20 * time.Second)
 	require.NoError(t, err)
@@ -151,7 +155,7 @@ func TestHostedNativeAppend(t *testing.T) {
 		}
 		t.Skip("kernel isolation unavailable")
 	}
-	for _, agent := range []parser.AgentType{parser.AgentPi, parser.AgentCodex} {
+	for _, agent := range []parser.AgentType{parser.AgentPi, parser.AgentOMP, parser.AgentOMO, parser.AgentStepCode, parser.AgentPrimeAgent, parser.AgentCodex} {
 		t.Run(string(agent), func(t *testing.T) {
 			root := t.TempDir()
 			const id = "11111111-2222-4333-8444-555555555555"
@@ -162,6 +166,10 @@ func TestHostedNativeAppend(t *testing.T) {
 				require.NoError(t, os.Mkdir(root, 0700))
 			}
 			path := filepath.Join(root, "rollout-2026-09-09T10-00-00-"+id+".jsonl")
+			if agent == parser.AgentOMP {
+				path = filepath.Join(root, "project", "demo.jsonl")
+				require.NoError(t, os.Mkdir(filepath.Dir(path), 0700))
+			}
 			stamp := func(i int) string { return fmt.Sprintf("2026-09-09T10:00:%02dZ", i) }
 			header := testjsonl.CodexSessionMetaJSON(id, "/work/project", "codex_cli_rs", stamp(0))
 			record := func(i int, role string) string {
@@ -175,7 +183,7 @@ func TestHostedNativeAppend(t *testing.T) {
 				return fmt.Sprintf(`{"type":"message","id":"m%d","parentId":"%s","timestamp":"%s","message":{"role":"%s","model":"test","content":[{"type":"text","text":"turn %d"}]}}`+"\n", i, parent, stamp(i), role, i)
 			}
 			fallback := `{"type":"event_msg","payload":{"type":"thread_rolled_back"},"timestamp":"2026-09-09T10:00:04Z"}` + "\n"
-			if agent == parser.AgentPi {
+			if parser.IsPiRawCaptureAgent(agent) {
 				header = `{"type":"session","id":"demo","cwd":"/work/project"}`
 				fallback = strings.Replace(record(4, "assistant"), "m3", "m1", 1)
 			}
@@ -195,10 +203,11 @@ func TestHostedNativeAppend(t *testing.T) {
 				got = p
 				return nil
 			})}
+			w.Projection = borrowingProjection{w.Projection.(projectionSinkFunc)}
 			tools := testjsonl.CodexFunctionCallWithCallIDJSON("read", "call", map[string]string{}, stamp(4)) + "\n"
 			result := testjsonl.CodexFunctionCallOutputJSON("call", "result", stamp(5)) + "\n"
 			after := testjsonl.CodexTokenCountJSON(stamp(6), 100, 10, 5) + "\n" + record(7, "assistant") + testjsonl.CodexTokenCountJSON(stamp(8), 120, 15, 5) + "\n" + `{"type":"event_msg","payload":{"type":"task_complete"},"timestamp":"2026-09-09T10:00:09Z"}` + "\n"
-			if agent == parser.AgentPi {
+			if parser.IsPiRawCaptureAgent(agent) {
 				tools = `{"type":"custom","id":"meta","parentId":"m3"}
 {"type":"message","id":"m4","parentId":"meta","timestamp":"2026-09-09T10:00:04Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"read","id":"call","arguments":{}}]}}
 `
@@ -209,10 +218,11 @@ func TestHostedNativeAppend(t *testing.T) {
 			for i, suffix := range []string{"", record(2, "assistant"), record(3, "user"), tools, result, after, fallback, record(9, "user")} {
 				var ref rawsync.ObjectRef
 				if i > 0 {
-					if i != 7 {
+					if i != 7 && i != 2 && i != 4 {
 						cp := w.appends.load()
 						require.NotNil(t, cp)
 						w.appends.last = restoreCheckpoint(cp.marshal(), m.Identity)
+						w.appends.warm = nil
 						require.NotNil(t, w.appends.last)
 					}
 					ref = objectRefForBytes(t, []byte(suffix))
