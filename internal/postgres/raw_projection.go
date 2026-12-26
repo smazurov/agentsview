@@ -40,6 +40,10 @@ func loadRawBranches(ctx context.Context, q hostedQuerier, where string, arg str
 }
 
 func (s *RawProjectionStore) Project(ctx context.Context, lease rawderive.JobLease, m rawsync.CanonicalManifest, parsed rawderive.ParsedManifest) error {
+	return s.ProjectWithCheckpoint(ctx, lease, m, parsed, nil)
+}
+
+func (s *RawProjectionStore) ProjectWithCheckpoint(ctx context.Context, lease rawderive.JobLease, m rawsync.CanonicalManifest, parsed rawderive.ParsedManifest, checkpoint []byte) error {
 	if err := s.validateManifest(m); err != nil {
 		return err
 	}
@@ -152,6 +156,7 @@ func (s *RawProjectionStore) Project(ctx context.Context, lease rawderive.JobLea
 	changed := false
 	derivedChanged := false
 	fresh := make(map[string][]byte)
+	prefixes := make(map[string]messagePrefix)
 	dialogueChanges := make([]string, 0)
 	for _, group := range ordered {
 		c, ok := candidates[group]
@@ -268,7 +273,11 @@ func (s *RawProjectionStore) Project(ctx context.Context, lease rawderive.JobLea
 		if err != nil {
 			return err
 		}
-		inserted, err := tx.ExecContext(ctx, `INSERT INTO raw_content_revisions(session_id,group_id,content_revision,payload) VALUES($1,$2,$3,$4) ON CONFLICT(session_id) DO NOTHING`, sessionID, group, revision, payload)
+		stored, digest, prefix, err := encodeRevision(ctx, tx, prepared, previous, lease.ProcessingVersion, payload)
+		if err != nil {
+			return err
+		}
+		inserted, err := tx.ExecContext(ctx, `INSERT INTO raw_content_revisions(session_id,group_id,content_revision,payload,message_fingerprint) VALUES($1,$2,$3,$4,$5) ON CONFLICT(session_id) DO NOTHING`, sessionID, group, revision, stored, digest)
 		if err != nil {
 			return err
 		}
@@ -281,6 +290,9 @@ func (s *RawProjectionStore) Project(ctx context.Context, lease rawderive.JobLea
 		// re-projected subagent supplies updated relationship provenance.
 		if count == 1 {
 			fresh[sessionID] = payload
+			if prefix.count > 0 {
+				prefixes[sessionID] = prefix
+			}
 		} else {
 			provChanged, err := syncRawRelationshipProvenance(ctx, tx, sessionID, prepared, payload)
 			if err != nil {
@@ -293,6 +305,11 @@ func (s *RawProjectionStore) Project(ctx context.Context, lease rawderive.JobLea
 			return err
 		}
 		derivedChanged = derivedChanged || dialogueChanged
+		if dialogueChanged && count == 0 {
+			if _, err = tx.ExecContext(ctx, `UPDATE raw_content_revisions SET message_fingerprint=NULL WHERE session_id=$1 AND message_fingerprint IS NOT NULL`, sessionID); err != nil {
+				return err
+			}
+		}
 		if dialogueChanged {
 			dialogueChanges = append(dialogueChanges, sessionID)
 		}
@@ -384,7 +401,7 @@ func (s *RawProjectionStore) Project(ctx context.Context, lease rawderive.JobLea
 			if !changed && !staleFrictionGroups[group] {
 				continue
 			}
-			changes, err := s.materializeGroup(ctx, tx, group, fresh)
+			changes, err := s.materializeGroupWithPrefixes(ctx, tx, group, fresh, prefixes)
 			if err != nil {
 				return err
 			}
@@ -417,6 +434,14 @@ func (s *RawProjectionStore) Project(ctx context.Context, lease rawderive.JobLea
 	}
 	if changed || derivedChanged || len(staleFrictionGroups) > 0 {
 		if err = publishRawRevision(ctx, tx, changed, embeddings); err != nil {
+			return err
+		}
+	}
+	if m.Manifest.Provider == parser.AgentClaude {
+		if !s.keepCheckpoint(parsed) || !complete || parsed.Tombstone || len(checkpoint) > rawderive.MaxCheckpointBytes {
+			checkpoint = nil
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE raw_corpus_state SET checkpoint_source=CASE WHEN $2::bytea IS NULL THEN NULL ELSE $1 END,append_checkpoint=$2 WHERE singleton=1 AND ($2::bytea IS NOT NULL OR checkpoint_source IS NOT NULL)`, s.checkpointKey(source), checkpoint); err != nil {
 			return err
 		}
 	}
@@ -475,7 +500,7 @@ func syncRawRelationshipProvenance(
 	).Scan(&storedBytes); err != nil {
 		return false, err
 	}
-	stored, err := decodeRawPayload(storedBytes)
+	stored, err := decodeRevision(ctx, tx, sessionID, storedBytes)
 	if err != nil {
 		return false, err
 	}
@@ -485,7 +510,7 @@ func syncRawRelationshipProvenance(
 		return false, nil
 	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE raw_content_revisions SET payload=$2 WHERE session_id=$1`, sessionID, payload,
+		`UPDATE raw_content_revisions SET payload=$2,message_fingerprint=NULL WHERE session_id=$1`, sessionID, payload,
 	); err != nil {
 		return false, err
 	}
@@ -520,7 +545,7 @@ func loadRawPayloadBytes(ctx context.Context, tx *sql.Tx, id string, payload []b
 	}
 	// Fresh rows use the same gob representation and mutable overlays as
 	// retained rows; gob can change optional zero values during decoding.
-	p, err := decodeRawPayload(payload)
+	p, err := decodeRevision(ctx, tx, id, payload)
 	if err != nil {
 		return p, err
 	}

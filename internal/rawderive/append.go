@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"compress/flate"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json/v2"
 	"errors"
 	"io"
 	"slices"
@@ -16,9 +19,7 @@ import (
 
 const checkpointWireLimit = 64 << 20
 
-// Keep one bounded, compressed parser result per worker. It is deliberately
-// volatile: no second durable copy of transcripts outside custody or the
-// configured archive policy. A restart or eviction costs a full parse.
+// The hot entry avoids reading the durable checkpoint on each append.
 type appendCache struct {
 	mu   sync.Mutex
 	last *appendCheckpoint
@@ -121,6 +122,15 @@ func (w *Worker) tryAppend(ctx context.Context, m rawsync.CanonicalManifest, ver
 		return ParsedManifest{}, false, nil
 	}
 	c := w.appends.load()
+	if c == nil {
+		if sink, ok := w.Projection.(CheckpointProjection); ok {
+			data, err := sink.LoadAppendCheckpoint(ctx, m)
+			if err != nil {
+				return ParsedManifest{}, false, err
+			}
+			c = restoreCheckpoint(data, m.Identity)
+		}
+	}
 	tail, match := c.suffix(m, version, mat.MaxTotalBytes)
 	if !match {
 		return ParsedManifest{}, false, nil
@@ -147,4 +157,57 @@ func (w *Worker) tryAppend(ctx context.Context, m rawsync.CanonicalManifest, ver
 	}
 	base.proof = delta.proof
 	return base, true, nil
+}
+
+// CheckpointProjection stores the checkpoint with the fenced publication.
+// A failed or superseded projection must not advance the resume point.
+type CheckpointProjection interface {
+	LoadAppendCheckpoint(context.Context, rawsync.CanonicalManifest) ([]byte, error)
+	ProjectWithCheckpoint(context.Context, JobLease, rawsync.CanonicalManifest, ParsedManifest, []byte) error
+}
+
+type checkpointHeader struct {
+	Version    string
+	ManifestID string
+	Manifest   []byte
+	Proof      parser.ClaudeAppendProof
+}
+
+// MaxCheckpointBytes includes the manifest, parser state and checksum.
+const MaxCheckpointBytes = 18 << 20
+
+func (c *appendCheckpoint) marshal() []byte {
+	if c == nil {
+		return nil
+	}
+	header, err := json.Marshal(checkpointHeader{c.version, c.manifest.ManifestID, c.manifest.CanonicalJSON, c.proof})
+	if err != nil || len(header)+len(c.data)+36 > MaxCheckpointBytes {
+		return nil
+	}
+	b := make([]byte, 36, 36+len(header)+len(c.data))
+	binary.BigEndian.PutUint32(b[32:], uint32(len(header)))
+	b = append(b, header...)
+	b = append(b, c.data...)
+	sum := sha256.Sum256(b[32:])
+	copy(b, sum[:])
+	return b
+}
+
+func restoreCheckpoint(b []byte, id rawsync.AuthIdentity) *appendCheckpoint {
+	if len(b) < 36 || len(b) > MaxCheckpointBytes || sha256.Sum256(b[32:]) != [32]byte(b[:32]) {
+		return nil
+	}
+	n := int(binary.BigEndian.Uint32(b[32:36]))
+	if n <= 0 || n > 2<<20 || n >= len(b)-36 {
+		return nil
+	}
+	var h checkpointHeader
+	if json.Unmarshal(b[36:36+n], &h) != nil || len(h.Proof.HashState) == 0 || len(h.Proof.HashState) > 256 {
+		return nil
+	}
+	m, err := rawsync.ParseCanonicalManifest(id, h.ManifestID, h.Manifest, rawsync.DefaultManifestLimits())
+	if err != nil || primaryClaudeEntry(m) < 0 {
+		return nil
+	}
+	return &appendCheckpoint{m, h.Version, h.Proof, b[36+n:]}
 }

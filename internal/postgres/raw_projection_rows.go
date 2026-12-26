@@ -1,9 +1,11 @@
 package postgres
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -122,6 +124,10 @@ func publishRawRevision(ctx context.Context, tx *sql.Tx, identityChanged bool, c
 // materializeGroup requires the caller to hold the group's row lock. It
 // returns the embedding changes for the caller to pass to publishRawRevision.
 func (s *RawProjectionStore) materializeGroup(ctx context.Context, tx *sql.Tx, group string, fresh map[string][]byte) ([]rawEmbeddingChange, error) {
+	return s.materializeGroupWithPrefixes(ctx, tx, group, fresh, nil)
+}
+
+func (s *RawProjectionStore) materializeGroupWithPrefixes(ctx context.Context, tx *sql.Tx, group string, fresh map[string][]byte, prefixes map[string]messagePrefix) ([]rawEmbeddingChange, error) {
 	if err := reconcileRawPrefixes(ctx, tx, group); err != nil {
 		return nil, err
 	}
@@ -160,6 +166,11 @@ func (s *RawProjectionStore) materializeGroup(ctx context.Context, tx *sql.Tx, g
 	if err != nil {
 		return nil, err
 	}
+	// Publish the successor before retiring its predecessor. Other
+	// cohorts can still select the old revision, so never move shared rows.
+	if len(prefixes) > 0 {
+		slices.SortStableFunc(contents, func(a, b content) int { return cmp.Compare(prefixes[b.id].count, prefixes[a.id].count) })
+	}
 	for _, c := range contents {
 		exists, err := rawPhysicalExists(ctx, tx, c.id)
 		if err != nil {
@@ -188,7 +199,11 @@ func (s *RawProjectionStore) materializeGroup(ctx context.Context, tx *sql.Tx, g
 				if err != nil {
 					return nil, err
 				}
-				if err = s.writePayload(ctx, tx, c.id, group, c.revision, payload); err != nil {
+				prefix := prefixes[c.id]
+				if len(cohorts[prefix.id]) != 0 {
+					prefix = messagePrefix{}
+				}
+				if err = s.writePayloadWithPrefix(ctx, tx, c.id, group, c.revision, payload, prefix); err != nil {
 					return nil, err
 				}
 			} else if err = s.refreshStaleRawFriction(
@@ -307,6 +322,10 @@ SELECT (SELECT count(*) FROM upserted)+(SELECT count(*) FROM pruned),
 }
 
 func (s *RawProjectionStore) writePayload(ctx context.Context, tx *sql.Tx, id, group, revision string, p ingest.PreparedSession) error {
+	return s.writePayloadWithPrefix(ctx, tx, id, group, revision, p, messagePrefix{})
+}
+
+func (s *RawProjectionStore) writePayloadWithPrefix(ctx context.Context, tx *sql.Tx, id, group, revision string, p ingest.PreparedSession, prefix messagePrefix) error {
 	// Capture parser provenance while p.Session.ID still holds the original
 	// identifier (such as agent-*), before replacing it with the hosted row ID.
 	if _, _, ok := p.Session.RelationshipProvenance(); !ok {
@@ -358,7 +377,25 @@ func (s *RawProjectionStore) writePayload(ctx context.Context, tx *sql.Tx, id, g
 	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET provenance_kind='raw',raw_group_id=$2,raw_content_revision=$3 WHERE id=$1`, id, group, revision); err != nil {
 		return err
 	}
-	if err := bulkInsertMessages(ctx, tx, id, p.Messages); err != nil {
+	messages := p.Messages
+	if prefix.count > 0 {
+		// Materialized identities are revision-specific. Reassign verified
+		// rows inside the same transaction so the large content stays in PostgreSQL.
+		result, err := tx.ExecContext(ctx, `UPDATE messages SET session_id=$1 WHERE session_id=$2 AND EXISTS (
+ SELECT 1 FROM sessions WHERE id=$2 AND raw_group_id=$3 AND provenance_kind='raw' AND data_version=$4
+ ) AND (SELECT count(*) FROM messages WHERE session_id=$2)=$5`, id, prefix.id, group, db.CurrentMirrorDataVersion(), prefix.count)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == int64(prefix.count) {
+			messages = messages[prefix.count:]
+		}
+	}
+	if err := bulkInsertMessages(ctx, tx, id, messages); err != nil {
 		return err
 	}
 	if err := bulkInsertToolCalls(ctx, tx, id, p.Messages); err != nil {

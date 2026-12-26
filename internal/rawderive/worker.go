@@ -391,7 +391,12 @@ func (w *Worker) runPipeline(
 	}
 	next := makeCheckpoint(manifest, lease.ProcessingVersion, parsed)
 	parsed.proof = nil
-	if err := w.Projection.Project(ctx, lease, manifest, parsed); err != nil {
+	if sink, ok := w.Projection.(CheckpointProjection); ok {
+		err = sink.ProjectWithCheckpoint(ctx, lease, manifest, parsed, next.marshal())
+	} else {
+		err = w.Projection.Project(ctx, lease, manifest, parsed)
+	}
+	if err != nil {
 		return "projection", err
 	}
 	if primaryClaudeEntry(manifest) >= 0 || manifest.Manifest.Kind == rawsync.ManifestTombstone {

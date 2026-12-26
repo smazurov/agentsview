@@ -401,11 +401,11 @@ func TestRawProjectionExpiredAndSupersededLeases(t *testing.T) {
 func TestRawProjectionRollsBackPayloadAndProofWhenCompletionFails(t *testing.T) {
 	t.Parallel()
 	f := newProjectionFixture(t)
-	m, _ := f.accept(t, "device-a", "capture-a", "")
+	m, _ := f.accept(t, "device-a", "capture-a", "", parser.AgentClaude)
 	lease := f.lease(t, m)
 	_, err := f.admin.ExecContext(t.Context(), `CREATE FUNCTION reject_projection_completion() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.state='complete' THEN RAISE EXCEPTION 'synthetic completion dependency unavailable'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_projection_completion BEFORE UPDATE ON raw_ingest_jobs FOR EACH ROW EXECUTE FUNCTION reject_projection_completion()`)
 	require.NoError(t, err)
-	err = f.sink.Project(t.Context(), lease, m, projectionOutcome("rollback"))
+	err = f.sink.ProjectWithCheckpoint(t.Context(), lease, m, projectionOutcome("rollback"), []byte("uncommitted"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "synthetic completion dependency unavailable")
 	for _, table := range []string{"sessions", "raw_session_branches", "raw_content_revisions", "raw_source_contributions", "raw_embedding_outbox"} {
@@ -413,6 +413,9 @@ func TestRawProjectionRollsBackPayloadAndProofWhenCompletionFails(t *testing.T) 
 		require.NoError(t, f.runtime.QueryRowContext(t.Context(), `SELECT count(*) FROM `+table).Scan(&count))
 		assert.Zero(t, count, table)
 	}
+	var cleared bool
+	require.NoError(t, f.runtime.QueryRowContext(t.Context(), `SELECT append_checkpoint IS NULL FROM raw_corpus_state`).Scan(&cleared))
+	assert.True(t, cleared)
 	var revision int64
 	require.NoError(t, f.runtime.QueryRowContext(t.Context(), `SELECT corpus_revision FROM raw_corpus_state`).Scan(&revision))
 	assert.Zero(t, revision)

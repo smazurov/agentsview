@@ -295,15 +295,33 @@ required.
 | Child CPU / open descriptors                 | 30 seconds / 64                                  |
 | Manifest bytes / entries / object references | 1 MiB / 4,096 / 16,384                           |
 
-For Claude Code, a worker can parse just the appended objects when the
-transcript continues a single message chain and all companion files stay
-unchanged. The worker keeps one compressed parser result in memory after
-publication, up to 16 MiB compressed and 64 MiB before compression. This
-temporary copy can include tool content even when the archive omits it.
-Restarting the worker discards the copy. Forks, rewrites, unsupported records
-and missing checkpoints trigger a full parse. The source size limit still
-applies to the whole capture, and PostgreSQL still publishes a complete
-revision.
+For Claude Code, the worker can parse just the new objects when ordinary
+messages continue a single chain and all companion files stay unchanged.
+Forks, rewrites, unsupported records and missing or damaged checkpoints
+trigger a full parse. The size limit applies to the whole capture.
+
+Each worker caches one compressed parser result in memory, up to 16 MiB
+compressed and 64 MiB before compression. A full archive that keeps tool
+images can also save one checkpoint per tenant in PostgreSQL. That checkpoint
+includes the source manifest and parsed content. Publication commits it with
+the revision, so a restarted worker can resume the last eligible source.
+Blocked tool categories and unclassified results under a category filter
+prevent persistence. Changing the policy invalidates the checkpoint without
+retroactively erasing retained data.
+
+PostgreSQL compares the entire normalized message prefix before storing an
+append as a reference to an earlier revision plus the new messages. After
+15 such references it writes a self-contained revision. Readers still see
+complete transcripts. Keep all retained revisions together when backing up
+or restoring a tenant. A runtime with UPDATE permission on
+`messages.session_id` can move rows from a retiring revision. With narrower
+permissions or a prefix still used by another session, it inserts the full
+set of visible rows.
+
+Before upgrading, back up the tenant and run
+`agentsview replica pg hosted-provision provision` with the owner role.
+Upgrade all readers and writers together. Older binaries cannot decode
+referenced revisions. Restore the pre-upgrade backup to roll back to one.
 
 Custody can accept files larger than the materialization limit. Those captures
 stay retained, though this worker cannot project them. If a selected generation

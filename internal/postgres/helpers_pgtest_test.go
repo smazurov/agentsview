@@ -20,6 +20,7 @@ import (
 	"github.com/gofrs/flock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/agentsview/internal/rawderive"
 )
 
 // Each test that asks for a database gets its own database on the TEST_PG_URL
@@ -512,6 +513,9 @@ func buildPGTemplate(ctx context.Context, server *pgTestServer, baseURL string, 
 }
 
 func TestMain(m *testing.M) {
+	if ok, code := rawderive.RunParserChild(os.Args[1:]); ok {
+		os.Exit(code)
+	}
 	cacheDir, err := os.MkdirTemp("", "agentsview-test-cache-*")
 	if err != nil {
 		panic(err)

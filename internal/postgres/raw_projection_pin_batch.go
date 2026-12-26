@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"slices"
@@ -92,6 +93,7 @@ func (s *RawProjectionStore) pinReferencePage(ctx context.Context, id, project s
 		}
 		defer rows.Close()
 		current := map[string]map[int]string{}
+		deltas := map[string][]byte{}
 		wanted := map[string]map[int]bool{}
 		for _, p := range pins {
 			if p.MessageKey != "" {
@@ -107,6 +109,10 @@ func (s *RawProjectionStore) pinReferencePage(ctx context.Context, id, project s
 			if err = rows.Scan(&session, &data); err != nil {
 				rows.Close()
 				return nil, err
+			}
+			if bytes.HasPrefix(data, []byte(deltaMarker)) {
+				deltas[session] = data
+				continue
 			}
 			payload, e := decodeRawPayload(data)
 			if e != nil {
@@ -131,6 +137,22 @@ func (s *RawProjectionStore) pinReferencePage(ctx context.Context, id, project s
 		rows.Close()
 		if err != nil {
 			return nil, err
+		}
+		for session, data := range deltas {
+			payload, e := decodeRevision(ctx, tx, session, data)
+			if e != nil {
+				return nil, e
+			}
+			keys := map[int]string{}
+			for _, m := range payload.Messages {
+				if wanted[session][m.Ordinal] {
+					keys[m.Ordinal], err = rawMessageKey(m)
+					if err != nil {
+						return nil, err
+					}
+				}
+			}
+			current[session] = keys
 		}
 		for i := range pins {
 			p := &pins[i]

@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS raw_session_groups (
 );
 CREATE TABLE IF NOT EXISTS raw_content_revisions (
  session_id TEXT PRIMARY KEY, group_id TEXT NOT NULL, content_revision TEXT NOT NULL,
- payload BYTEA NOT NULL, recency_state JSONB NOT NULL DEFAULT '{}', UNIQUE(group_id,content_revision)
+ payload BYTEA NOT NULL, message_fingerprint BYTEA, recency_state JSONB NOT NULL DEFAULT '{}', UNIQUE(group_id,content_revision)
 );
 CREATE TABLE IF NOT EXISTS raw_message_dialogue (
  session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, dialogue_text TEXT NOT NULL,
@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS raw_pins (
  note TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), PRIMARY KEY(group_id,branch_id,message_key)
 );
 CREATE TABLE IF NOT EXISTS raw_corpus_state (
- singleton SMALLINT PRIMARY KEY, corpus_revision BIGINT NOT NULL DEFAULT 0,
+ singleton SMALLINT PRIMARY KEY, append_checkpoint BYTEA, checkpoint_source TEXT, corpus_revision BIGINT NOT NULL DEFAULT 0,
  identity_revision BIGINT NOT NULL DEFAULT 0, selection_revision BIGINT NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS raw_embedding_outbox (
@@ -171,7 +171,11 @@ func installRawProjectionUpgrade(ctx context.Context, tx *sql.Tx, schema, tenant
 	if err := ensureRawProjectionJobColumns(ctx, tx); err != nil {
 		return err
 	}
-	migrations := append(schemaColumnMigrations(), columnMigration{"raw_pins", "created_at", `created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()`, "adding durable raw pin creation time"}, columnMigration{"raw_content_revisions", "recency_state", `recency_state JSONB NOT NULL DEFAULT '{}'`, "adding raw content recency state"}, columnMigration{"raw_message_dialogue", "is_content", `is_content BOOLEAN NOT NULL DEFAULT FALSE`, "adding raw dialogue content marker"})
+	migrations := append(schemaColumnMigrations(),
+		columnMigration{"raw_content_revisions", "message_fingerprint", "message_fingerprint BYTEA", "adding raw message prefix fingerprint"},
+		columnMigration{"raw_corpus_state", "append_checkpoint", "append_checkpoint BYTEA", "adding hosted parser checkpoint"},
+		columnMigration{"raw_corpus_state", "checkpoint_source", "checkpoint_source TEXT", "adding hosted checkpoint source"},
+		columnMigration{"raw_pins", "created_at", `created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()`, "adding durable raw pin creation time"}, columnMigration{"raw_content_revisions", "recency_state", `recency_state JSONB NOT NULL DEFAULT '{}'`, "adding raw content recency state"}, columnMigration{"raw_message_dialogue", "is_content", `is_content BOOLEAN NOT NULL DEFAULT FALSE`, "adding raw dialogue content marker"})
 	columns, err := loadExistingColumns(ctx, tx, migrations)
 	if err != nil {
 		return err
