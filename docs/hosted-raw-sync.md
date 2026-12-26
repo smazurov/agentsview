@@ -165,6 +165,7 @@ GRANT INSERT, UPDATE ON hosted_sessions.raw_objects,
   hosted_sessions.raw_source_projections, hosted_sessions.raw_session_groups,
   hosted_sessions.raw_content_revisions, hosted_sessions.raw_session_branches,
   hosted_sessions.raw_corpus_state, hosted_sessions.raw_projection_rollouts,
+  hosted_sessions.raw_append_checkpoints,
   hosted_sessions.excluded_sessions TO hosted_runtime;
 GRANT INSERT ON hosted_sessions.raw_manifests TO hosted_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON hosted_sessions.raw_message_dialogue
@@ -191,7 +192,7 @@ GRANT USAGE ON SEQUENCE hosted_sessions.raw_ingest_jobs_id_seq,
 
 For an existing deployment, run
 `agentsview replica pg hosted-provision provision` first, then apply the
-`raw_message_dialogue`, `UPDATE (dialogue_text, dialogue_is_content)`, and
+`raw_append_checkpoints` (SELECT, INSERT, UPDATE), `raw_message_dialogue`, `UPDATE (dialogue_text, dialogue_is_content)`, and
 pricing grants above as the owner. `ON ALL TABLES` grants cover only tables that
 existed when they ran, and the runtime fails startup until provisioning and the
 required raw sync grants are complete. The pricing grants are optional; they
@@ -308,12 +309,21 @@ depends on the provider.
 
 Other providers, forks, rewrites, unsupported records and missing or damaged
 checkpoints use a full parse. The size limit applies to the whole capture.
+If the parser discovers a fork or unsupported record in the new objects,
+the worker starts a second sandbox for the full parse and skips the next
+append attempt for that source. Such updates can
+take longer than direct replay. Successful appends still decode the previous
+checkpoint and compress the updated result. The largest savings come from
+skipping unchanged source objects, especially large companion files.
 
 Each worker caches one compressed parser result in memory, up to 16 MiB
 compressed and 64 MiB before compression. A full archive that keeps tool
-images can also save one checkpoint per tenant in PostgreSQL. That checkpoint
-includes the source manifest and parsed content. Publication commits it with
-the revision, so a restarted worker can resume the last eligible source.
+images can also save up to eight source checkpoints per tenant in PostgreSQL.
+Each checkpoint is limited to 18 MiB. New sources evict the oldest write
+when all slots are occupied. Each checkpoint includes the source manifest
+and parsed content, including the recorded starting directory. Publication writes the checkpoint before taking the
+corpus lock and commits it with the revision. A restarted worker can resume
+any retained source.
 Blocked tool categories and unclassified results under a category filter
 prevent persistence. Changing the policy invalidates the checkpoint without
 retroactively erasing retained data.

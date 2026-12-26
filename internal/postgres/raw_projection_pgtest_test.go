@@ -408,14 +408,11 @@ func TestRawProjectionRollsBackPayloadAndProofWhenCompletionFails(t *testing.T) 
 	err = f.sink.ProjectWithCheckpoint(t.Context(), lease, m, projectionOutcome("rollback"), []byte("uncommitted"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "synthetic completion dependency unavailable")
-	for _, table := range []string{"sessions", "raw_session_branches", "raw_content_revisions", "raw_source_contributions", "raw_embedding_outbox"} {
+	for _, table := range []string{"sessions", "raw_session_branches", "raw_content_revisions", "raw_source_contributions", "raw_embedding_outbox", "raw_append_checkpoints"} {
 		var count int
 		require.NoError(t, f.runtime.QueryRowContext(t.Context(), `SELECT count(*) FROM `+table).Scan(&count))
 		assert.Zero(t, count, table)
 	}
-	var cleared bool
-	require.NoError(t, f.runtime.QueryRowContext(t.Context(), `SELECT append_checkpoint IS NULL FROM raw_corpus_state`).Scan(&cleared))
-	assert.True(t, cleared)
 	var revision int64
 	require.NoError(t, f.runtime.QueryRowContext(t.Context(), `SELECT corpus_revision FROM raw_corpus_state`).Scan(&revision))
 	assert.Zero(t, revision)

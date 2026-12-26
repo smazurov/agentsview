@@ -103,7 +103,7 @@ func TestHostedAppendPublication(t *testing.T) {
 		require.NoError(t, f.sink.SetPin(ctx, "demo", 0, true, "first turn"))
 		if !resume {
 			// Simulate the same append after losing both optional accelerators.
-			_, err = f.runtime.ExecContext(ctx, `UPDATE raw_corpus_state SET append_checkpoint=NULL`)
+			_, err = f.runtime.ExecContext(ctx, `UPDATE raw_append_checkpoints SET append_checkpoint=NULL`)
 			require.NoError(t, err)
 			_, err = f.runtime.ExecContext(ctx, `UPDATE raw_content_revisions SET message_fingerprint=NULL`)
 			require.NoError(t, err)
@@ -138,7 +138,7 @@ func TestHostedAppendPublication(t *testing.T) {
 		require.NoError(t, tx.QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE session_id=$1`, third).Scan(&n))
 		require.Equal(t, 4, n)
 		require.NoError(t, tx.Rollback())
-		_, err = f.runtime.ExecContext(ctx, `UPDATE raw_corpus_state SET append_checkpoint='broken'::bytea`)
+		_, err = f.runtime.ExecContext(ctx, `UPDATE raw_append_checkpoints SET append_checkpoint='broken'::bytea`)
 		require.NoError(t, err)
 		d := add(line(4, "m3", "user", "another prompt"))
 		run("cold", []rawsync.ObjectRef{a, b, c, d}, a.Length+b.Length+c.Length+d.Length+int64(count)*sidecar.Length)

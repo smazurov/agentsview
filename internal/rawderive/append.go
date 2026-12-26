@@ -123,48 +123,57 @@ func makeCheckpoint(m rawsync.CanonicalManifest, version string, p ParsedManifes
 	return &appendCheckpoint{m, version, *p.proof, b.Bytes()}
 }
 
-func (w *Worker) tryAppend(ctx context.Context, m rawsync.CanonicalManifest, version string) (ParsedManifest, bool, error) {
+type appendStatus uint8
+
+const (
+	appendMiss appendStatus = iota
+	appendHit
+	appendRejected
+)
+
+func (w *Worker) tryAppend(ctx context.Context, m rawsync.CanonicalManifest, version string) (ParsedManifest, appendStatus, error) {
 	p, ok := w.Parser.(*SubprocessParser)
 	mat, standard := w.Materializer.(Materializer)
 	if !ok || !standard || primaryAppendEntry(m) < 0 {
-		return ParsedManifest{}, false, nil
+		return ParsedManifest{}, appendMiss, nil
 	}
 	c := w.appends.load()
-	if c == nil {
+	tail, match := c.suffix(m, version, mat.MaxTotalBytes)
+	if !match {
 		if sink, ok := w.Projection.(CheckpointProjection); ok {
 			data, err := sink.LoadAppendCheckpoint(ctx, m)
 			if err != nil {
-				return ParsedManifest{}, false, err
+				return ParsedManifest{}, appendMiss, ctx.Err()
 			}
 			c = restoreCheckpoint(data, m.Identity)
+			tail, match = c.suffix(m, version, mat.MaxTotalBytes)
 		}
 	}
-	tail, match := c.suffix(m, version, mat.MaxTotalBytes)
 	if !match {
-		return ParsedManifest{}, false, nil
+		return ParsedManifest{}, appendMiss, nil
 	}
 	if err := rawsync.ValidateCanonicalManifest(m); err != nil {
-		return ParsedManifest{}, false, err
+		return ParsedManifest{}, appendMiss, err
 	}
 	tree, err := mat.Materialize(ctx, tail)
 	if err != nil {
-		return ParsedManifest{}, false, err
+		return ParsedManifest{}, appendMiss, err
 	}
 	delta, parseErr := p.execute(ctx, tree.Root(), parserRequest{Checkpoint: true, Identity: tail.Identity, ManifestID: tail.ManifestID, CanonicalJSON: tail.CanonicalJSON, Prefix: &c.proof})
 	if cleanupErr := tree.Cleanup(); cleanupErr != nil {
-		return ParsedManifest{}, false, errors.Join(cleanupErr, tree.Cleanup())
+		return ParsedManifest{}, appendMiss, errors.Join(cleanupErr, tree.Cleanup())
 	}
 	if parseErr != nil || delta.proof == nil || len(delta.Outcome.Results) != 1 {
-		return ParsedManifest{}, false, ctx.Err()
+		return ParsedManifest{}, appendRejected, ctx.Err()
 	}
 	reader := flate.NewReader(bytes.NewReader(c.data))
 	defer reader.Close()
 	base, err := decodeParserOutcome(io.LimitReader(reader, checkpointWireLimit+1))
 	if err != nil || len(base.Outcome.Results) != 1 || !parser.HostedAppends(m.Manifest.Provider).Join(ctx, &base.Outcome.Results[0].Result, delta.Outcome.Results[0].Result, *delta.proof) {
-		return ParsedManifest{}, false, ctx.Err()
+		return ParsedManifest{}, appendRejected, ctx.Err()
 	}
 	base.proof = delta.proof
-	return base, true, nil
+	return base, appendHit, nil
 }
 
 // CheckpointProjection stores the checkpoint with the fenced publication.

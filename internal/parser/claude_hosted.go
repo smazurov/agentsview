@@ -82,7 +82,7 @@ func plainClaudeAppend(line []byte, id string, msg ParsedMessage) bool {
 	}
 	for key := range fields {
 		switch key {
-		case "type", "uuid", "parentUuid", "timestamp", "sessionId", "message", "requestId", "isSidechain", "cwd", "version", "gitBranch", "entrypoint", "userType", "promptId", "permissionMode":
+		case "type", "uuid", "parentUuid", "timestamp", "sessionId", "message", "requestId", "isSidechain", "cwd", "version", "gitBranch", "entrypoint", "userType", "promptId", "promptSource", "permissionMode":
 		default:
 			return false
 		}
@@ -138,9 +138,13 @@ func (claudeAppend) Join(ctx context.Context, base *ParseResult, tail ParseResul
 	for i := len(base.Messages); i < len(messages); i++ {
 		messages[i].Ordinal = i
 	}
+	// The prefix already has a nonempty preview. Its channel-origin
+	// metadata is private to the original parse and absent on the wire.
+	preview := s.FirstMessage
 	if summarizeClaudeMessages(ctx, s, messages, tail.Messages) != nil {
 		return false
 	}
+	s.FirstMessage = preview
 	s.TerminationStatus = Classify(messages, claudeStopReason(messages), false)
 	s.File.Size += t.File.Size
 	s.File.Mtime = t.File.Mtime

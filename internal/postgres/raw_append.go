@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/gob"
 	"errors"
+	"io"
 	"maps"
 	"slices"
 
@@ -65,11 +66,34 @@ func (s *RawProjectionStore) LoadAppendCheckpoint(ctx context.Context, m rawsync
 		return nil, err
 	}
 	var data []byte
-	err := s.db.QueryRowContext(ctx, `SELECT append_checkpoint FROM raw_corpus_state WHERE singleton=1 AND checkpoint_source=$1 AND octet_length(append_checkpoint)<=$2`, s.checkpointKey(rawSourceID(m)), rawderive.MaxCheckpointBytes).Scan(&data)
+	err := s.db.QueryRowContext(ctx, `SELECT append_checkpoint FROM raw_append_checkpoints WHERE checkpoint_source=$1 AND octet_length(append_checkpoint)<=$2`, s.checkpointKey(rawSourceID(m)), rawderive.MaxCheckpointBytes).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	return data, err
+}
+
+// Eight slots bound retained data per tenant. Source heads serialize same-source
+// writers. Concurrent misses can select the same victim, so only replace a
+// slot whose owner is still the one observed during selection.
+const checkpointSlots = 8
+
+func (s *RawProjectionStore) storeCheckpoint(ctx context.Context, tx *sql.Tx, source string, data []byte) error {
+	if len(data) == 0 {
+		_, err := tx.ExecContext(ctx, `UPDATE raw_append_checkpoints SET append_checkpoint=NULL WHERE source_id=$1 AND append_checkpoint IS NOT NULL`, source)
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `WITH victim AS (
+ SELECT n.slot,c.source_id,c.written_at FROM generate_series(1,$1::integer) AS n(slot)
+ LEFT JOIN raw_append_checkpoints c ON c.slot=n.slot
+ ORDER BY COALESCE(c.source_id=$2,false) DESC, (c.append_checkpoint IS NULL) DESC,c.written_at,n.slot LIMIT 1
+ )
+ INSERT INTO raw_append_checkpoints(slot,source_id,checkpoint_source,append_checkpoint,written_at)
+ SELECT slot,$2,$3,$4,clock_timestamp() FROM victim
+ ON CONFLICT(slot) DO UPDATE SET source_id=excluded.source_id,checkpoint_source=excluded.checkpoint_source,
+ append_checkpoint=excluded.append_checkpoint,written_at=excluded.written_at
+ WHERE (raw_append_checkpoints.source_id,raw_append_checkpoints.written_at)=(SELECT source_id,written_at FROM victim)`, checkpointSlots, source, s.checkpointKey(source), data)
+	return err
 }
 
 // Retained revisions remain immutable. The marker fails closed in a legacy
@@ -80,6 +104,14 @@ const maxDeltaDepth = 15
 type messagePrefix struct {
 	id    string
 	count int
+}
+
+// Gob assigns process-global type IDs on first encoding. Register the
+// message graph before request order can influence persisted fingerprints.
+func init() {
+	if err := gob.NewEncoder(io.Discard).Encode(db.Message{}); err != nil {
+		panic(err)
+	}
 }
 
 // Include dialogue and tool state. Content revisions deliberately omit

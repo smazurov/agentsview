@@ -432,16 +432,16 @@ func (s *RawProjectionStore) ProjectWithCheckpoint(ctx context.Context, lease ra
 	if err != nil {
 		return err
 	}
-	if changed || derivedChanged || len(staleFrictionGroups) > 0 {
-		if err = publishRawRevision(ctx, tx, changed, embeddings); err != nil {
+	if parser.HostedAppends(m.Manifest.Provider) != nil {
+		if !complete || parsed.Tombstone || len(checkpoint) > rawderive.MaxCheckpointBytes || len(checkpoint) > 0 && !s.keepCheckpoint(parsed) {
+			checkpoint = nil
+		}
+		if err = s.storeCheckpoint(ctx, tx, source, checkpoint); err != nil {
 			return err
 		}
 	}
-	if parser.HostedAppends(m.Manifest.Provider) != nil {
-		if !s.keepCheckpoint(parsed) || !complete || parsed.Tombstone || len(checkpoint) > rawderive.MaxCheckpointBytes {
-			checkpoint = nil
-		}
-		if _, err = tx.ExecContext(ctx, `UPDATE raw_corpus_state SET checkpoint_source=CASE WHEN $2::bytea IS NULL THEN NULL ELSE $1 END,append_checkpoint=$2 WHERE singleton=1 AND ($2::bytea IS NOT NULL OR checkpoint_source IS NOT NULL)`, s.checkpointKey(source), checkpoint); err != nil {
+	if changed || derivedChanged || len(staleFrictionGroups) > 0 {
+		if err = publishRawRevision(ctx, tx, changed, embeddings); err != nil {
 			return err
 		}
 	}

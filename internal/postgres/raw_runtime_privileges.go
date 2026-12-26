@@ -40,6 +40,7 @@ var hostedProjectionPrivileges = []struct{ table, privileges string }{
 	{"raw_curation", "SELECT,INSERT,UPDATE,DELETE"},
 	{"raw_pins", "SELECT,INSERT,UPDATE,DELETE"},
 	{"raw_corpus_state", "SELECT,INSERT,UPDATE"},
+	{"raw_append_checkpoints", "SELECT,INSERT,UPDATE"},
 	{"raw_embedding_outbox", "SELECT,INSERT"},
 	{"raw_session_links", "SELECT,INSERT,DELETE"},
 	{"raw_projection_rollouts", "SELECT,INSERT,UPDATE"},

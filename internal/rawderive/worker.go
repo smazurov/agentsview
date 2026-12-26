@@ -379,15 +379,20 @@ func (w *Worker) runPipeline(
 	if manifest.ManifestID != lease.ManifestID || manifest.Identity != lease.Identity {
 		return "manifest", fmt.Errorf("%w: loaded manifest does not match its lease", rawsync.ErrInvalid)
 	}
-	parsed, hit, err := w.tryAppend(ctx, manifest, lease.ProcessingVersion)
+	parsed, status, err := w.tryAppend(ctx, manifest, lease.ProcessingVersion)
 	if err != nil {
 		return "materialize", err
 	}
-	if !hit {
+	if status != appendHit {
 		parsed, stage, err = w.parseFull(ctx, manifest)
 		if err != nil {
 			return stage, err
 		}
+	}
+	// A rejected suffix often starts a run of unsupported tool events.
+	// Skip one generation of speculation for this source.
+	if status == appendRejected {
+		parsed.proof = nil
 	}
 	next := makeCheckpoint(manifest, lease.ProcessingVersion, parsed)
 	parsed.proof = nil

@@ -61,6 +61,43 @@ func testRawProjectionAppendChain(t *testing.T, agent parser.AgentType) {
 		}
 	}
 	var empty bool
-	require.NoError(t, f.runtime.QueryRowContext(ctx, `SELECT append_checkpoint IS NULL AND checkpoint_source IS NULL FROM raw_corpus_state`).Scan(&empty))
+	require.NoError(t, f.runtime.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM raw_append_checkpoints WHERE append_checkpoint IS NOT NULL)`).Scan(&empty))
 	require.True(t, empty)
+}
+
+func TestCheckpointSlots(t *testing.T) {
+	f := newProjectionFixture(t)
+	ctx := t.Context()
+	write := func(source string, data []byte) {
+		t.Helper()
+		tx, err := f.runtime.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		require.NoError(t, f.sink.storeCheckpoint(ctx, tx, source, data))
+		require.NoError(t, tx.Commit())
+	}
+	a, _ := f.accept(t, "device-a", "first", "")
+	b, _ := f.accept(t, "device-b", "second", "")
+	check := func() {
+		t.Helper()
+		data, err := f.sink.LoadAppendCheckpoint(ctx, a)
+		require.NoError(t, err)
+		require.Equal(t, []byte("first"), data)
+	}
+	write(rawSourceID(a), []byte("first"))
+	write(rawSourceID(b), []byte("second"))
+	check()
+	write(rawSourceID(b), nil)
+	check()
+	for i := 0; i < checkpointSlots-1; i++ {
+		write(fmt.Sprint(i), []byte("other"))
+	}
+	check()
+	write("overflow", []byte("last"))
+	data, err := f.sink.LoadAppendCheckpoint(ctx, a)
+	require.NoError(t, err)
+	require.Empty(t, data)
+	var count int
+	require.NoError(t, f.runtime.QueryRowContext(ctx, "SELECT count(*) FROM raw_append_checkpoints").Scan(&count))
+	require.Equal(t, checkpointSlots, count)
 }

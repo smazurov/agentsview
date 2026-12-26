@@ -59,7 +59,7 @@ func TestHostedClaudeAppend(t *testing.T) {
 		companions = 146
 		sidecar = add(strings.Repeat("x", 2600000))
 	}
-	c := add(record(12, "m11", "user", "question"))
+	c := add(strings.Replace(record(12, "m11", "user", "question"), `"type":"user"`, `"type":"user","promptSource":"user"`, 1))
 	fork := add(record(13, "m0", "user", "branch"))
 	run := func(refs []rawsync.ObjectRef, hit bool) {
 		t.Helper()
@@ -98,6 +98,22 @@ func TestHostedClaudeAppend(t *testing.T) {
 	run([]rawsync.ObjectRef{a, b, c, fork}, false)
 	require.Len(t, got.Outcome.Results, 2)
 	run([]rawsync.ObjectRef{add(strings.Replace(prefix, "hello", "other", 1)), b}, false)
+	channel := add(strings.Replace(strings.Replace(prefix, "hello", `<channel source=\"telegram\">question</channel>`, 1), `"type":"user"`, `"type":"user","isMeta":true,"origin":{"kind":"channel"}`, 1))
+	run([]rawsync.ObjectRef{channel}, false)
+	saved := &savedProjection{projectionSinkFunc: w.Projection.(projectionSinkFunc), data: w.appends.load().marshal()}
+	w.Projection = saved
+	// Another worker has published the required prefix while this worker
+	// still has a different source in memory.
+	stale := *w.appends.load()
+	stale.manifest.Manifest.SourceKey = "/other/project/session.jsonl"
+	w.appends.last = &stale
+	run([]rawsync.ObjectRef{channel, b}, true)
+	require.Equal(t, 1, saved.loads)
+	require.Equal(t, "question", got.Outcome.Results[0].Result.Session.FirstMessage)
+	w.appends.last = nil
+	saved.err = fmt.Errorf("checkpoint unavailable")
+	run([]rawsync.ObjectRef{channel, b, c}, false)
+	require.Equal(t, 2, saved.loads)
 }
 
 func TestHostedNativeAppend(t *testing.T) {
@@ -144,13 +160,17 @@ func TestHostedNativeAppend(t *testing.T) {
 				got = p
 				return nil
 			})}
-			for i, suffix := range []string{"", record(2, "assistant"), record(3, "user"), fallback} {
+			for i, suffix := range []string{"", record(2, "assistant"), record(3, "user"), fallback, record(5, "user")} {
 				var ref rawsync.ObjectRef
 				if i > 0 {
-					cp := w.appends.load()
-					require.NotNil(t, cp)
-					w.appends.last = restoreCheckpoint(cp.marshal(), m.Identity)
-					require.NotNil(t, w.appends.last)
+					if i == 4 {
+						require.Nil(t, w.appends.load())
+					} else {
+						cp := w.appends.load()
+						require.NotNil(t, cp)
+						w.appends.last = restoreCheckpoint(cp.marshal(), m.Identity)
+						require.NotNil(t, w.appends.last)
+					}
 					ref = objectRefForBytes(t, []byte(suffix))
 					store.objects[ref] = []byte(suffix)
 					next := m.Manifest
@@ -168,7 +188,11 @@ func TestHostedNativeAppend(t *testing.T) {
 				if i == 1 || i == 2 {
 					require.Equal(t, []rawsync.ObjectRef{ref}, store.opened)
 				} else {
-					require.GreaterOrEqual(t, len(store.opened), i+1)
+					if i == 4 {
+						require.Len(t, store.opened, i+1)
+					} else {
+						require.GreaterOrEqual(t, len(store.opened), i+1)
+					}
 				}
 				full, _, err := w.parseFull(t.Context(), m)
 				require.NoError(t, err)
@@ -177,4 +201,20 @@ func TestHostedNativeAppend(t *testing.T) {
 			}
 		})
 	}
+}
+
+type savedProjection struct {
+	projectionSinkFunc
+	data  []byte
+	loads int
+	err   error
+}
+
+func (s *savedProjection) LoadAppendCheckpoint(context.Context, rawsync.CanonicalManifest) ([]byte, error) {
+	s.loads++
+	return s.data, s.err
+}
+func (s *savedProjection) ProjectWithCheckpoint(ctx context.Context, l JobLease, m rawsync.CanonicalManifest, p ParsedManifest, data []byte) error {
+	s.data = data
+	return s.Project(ctx, l, m, p)
 }

@@ -1,12 +1,19 @@
 package postgres
 
 import (
+	"encoding/gob"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"testing"
+
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/agentsview/internal/config"
+	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/ingest"
 	"go.kenn.io/agentsview/internal/parser"
 	"go.kenn.io/agentsview/internal/rawderive"
-	"testing"
 )
 
 func TestCheckpointRespectsContentPolicy(t *testing.T) {
@@ -27,4 +34,24 @@ func TestCheckpointRespectsContentPolicy(t *testing.T) {
 	r.Messages = nil
 	s.options.Content.ArchiveContent = config.ArchiveContentUsage
 	require.False(t, s.keepCheckpoint(data))
+}
+
+func TestFingerprintAcrossProcesses(t *testing.T) {
+	if mode := os.Getenv("AV_FINGERPRINT_HELPER"); mode != "" {
+		if mode == "other-first" {
+			require.NoError(t, gob.NewEncoder(io.Discard).Encode(struct{ Other string }{"other"}))
+		}
+		digest, err := fingerprintMessages([]db.Message{{Content: "sample", ToolCalls: []db.ToolCall{{ToolName: "read"}}}})
+		require.NoError(t, err)
+		fmt.Printf("%x\n", digest)
+		return
+	}
+	run := func(mode string) string {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFingerprintAcrossProcesses$")
+		cmd.Env = append(os.Environ(), "AV_FINGERPRINT_HELPER="+mode)
+		output, err := cmd.Output()
+		require.NoError(t, err)
+		return string(output)
+	}
+	require.Equal(t, run("first"), run("other-first"))
 }
