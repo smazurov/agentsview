@@ -20,6 +20,7 @@ import (
 // ParsedManifest is the provider-owned normalized outcome for one raw source
 // generation. Tombstones intentionally carry an empty outcome.
 type ParsedManifest struct {
+	proof     *parser.ClaudeAppendProof
 	Outcome   parser.ParseOutcome
 	Tombstone bool
 	// ReplaceSessionContent requests full content replacement for emitted

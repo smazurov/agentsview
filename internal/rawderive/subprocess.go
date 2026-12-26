@@ -43,6 +43,8 @@ func NewSubprocessParser(wall time.Duration) (*SubprocessParser, error) {
 }
 
 type parserRequest struct {
+	Checkpoint    bool
+	PrefixHash    []byte
 	Identity      rawsync.AuthIdentity
 	ManifestID    string
 	CanonicalJSON []byte
@@ -57,6 +59,7 @@ type wireMessageState struct {
 	TokenUsageNil bool
 }
 type wireOutcome struct {
+	Proof                 *parser.ClaudeAppendProof `json:",omitempty"`
 	Outcome               parser.ParseOutcome
 	Tombstone             bool
 	ReplaceSessionContent bool
@@ -67,7 +70,7 @@ type wireOutcome struct {
 }
 
 func encodeParserOutcome(dst io.Writer, p ParsedManifest) error {
-	w := wireOutcome{Outcome: p.Outcome, Tombstone: p.Tombstone, ReplaceSessionContent: p.ReplaceSessionContent}
+	w := wireOutcome{Proof: p.proof, Outcome: p.Outcome, Tombstone: p.Tombstone, ReplaceSessionContent: p.ReplaceSessionContent}
 	w.Outcome.SourceErrors = nil
 	for _, e := range p.Outcome.SourceErrors {
 		w.Errors = append(w.Errors, wireSourceError{e.SourceKey, e.DisplayPath, e.SessionID, jobErrorCode(e.Err), e.Retryable})
@@ -154,7 +157,10 @@ func decodeParserOutcome(src io.Reader) (ParsedManifest, error) {
 	if n != len(w.Digests) {
 		return ParsedManifest{}, errParserProtocol
 	}
-	return ParsedManifest{Outcome: w.Outcome, Tombstone: w.Tombstone, ReplaceSessionContent: w.ReplaceSessionContent}, nil
+	if parserOutputLimit+1-limited.N > checkpointWireLimit {
+		w.Proof = nil
+	}
+	return ParsedManifest{proof: w.Proof, Outcome: w.Outcome, Tombstone: w.Tombstone, ReplaceSessionContent: w.ReplaceSessionContent}, nil
 }
 
 func (p *SubprocessParser) Preflight(ctx context.Context) error {
@@ -174,6 +180,10 @@ func (p *SubprocessParser) Preflight(ctx context.Context) error {
 }
 
 func (p *SubprocessParser) Parse(ctx context.Context, m rawsync.CanonicalManifest, tree *Materialization) (ParsedManifest, error) {
+	return p.parseSnapshot(ctx, m, tree, false)
+}
+
+func (p *SubprocessParser) parseSnapshot(ctx context.Context, m rawsync.CanonicalManifest, tree *Materialization, checkpoint bool) (ParsedManifest, error) {
 	if err := rawsync.ValidateCanonicalManifest(m); err != nil {
 		return ParsedManifest{}, err
 	}
@@ -183,7 +193,7 @@ func (p *SubprocessParser) Parse(ctx context.Context, m rawsync.CanonicalManifes
 	if tree == nil || tree.Root() == "" {
 		return ParsedManifest{}, rawsync.ErrInvalid
 	}
-	return p.execute(ctx, tree.Root(), parserRequest{Identity: m.Identity, ManifestID: m.ManifestID, CanonicalJSON: m.CanonicalJSON})
+	return p.execute(ctx, tree.Root(), parserRequest{Checkpoint: checkpoint, Identity: m.Identity, ManifestID: m.ManifestID, CanonicalJSON: m.CanonicalJSON})
 }
 
 func (p *SubprocessParser) execute(parent context.Context, source string, req parserRequest) (ParsedManifest, error) {
@@ -397,6 +407,13 @@ func RunParserChild(args []string) (bool, int) {
 	result, err := provider.Parse(context.Background(), m, tree)
 	if err != nil {
 		return true, 79
+	}
+	if i := primaryClaudeEntry(m); req.Checkpoint && i >= 0 && result.Outcome.ResultSetComplete && !result.Outcome.ForceReplace && len(result.Outcome.Results) == 1 && len(result.Outcome.SourceErrors) == 0 && len(result.Outcome.ExcludedSessionIDs) == 0 {
+		entry := m.Manifest.Entries[i]
+		r := result.Outcome.Results[0].Result
+		if r.Session.File.Path == m.Manifest.SourceKey && r.Session.File.Size == entry.Length {
+			result.proof = parser.CheckClaudeAppend(context.Background(), tree.entries[entry.Path], r, req.PrefixHash)
+		}
 	}
 	output := &parserOutputWriter{dst: os.Stdout, remaining: parserOutputLimit}
 	if err = encodeParserOutcome(output, result); err != nil {

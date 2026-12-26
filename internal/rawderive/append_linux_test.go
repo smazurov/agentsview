@@ -1,0 +1,99 @@
+//go:build linux && (amd64 || arm64) && !race
+
+package rawderive
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"go.kenn.io/agentsview/internal/parser"
+	"go.kenn.io/agentsview/internal/rawsync"
+)
+
+func TestHostedClaudeAppend(t *testing.T) {
+	p, err := NewSubprocessParser(20 * time.Second)
+	require.NoError(t, err)
+	if err = p.Preflight(t.Context()); err != nil {
+		if os.Getenv("RAW_SANDBOX_REQUIRED") == "1" {
+			require.NoError(t, err)
+		}
+		t.Skip("kernel isolation unavailable")
+	}
+	store := &materializerStore{objects: map[rawsync.ObjectRef][]byte{}}
+	mat := Materializer{Store: store, BaseDir: t.TempDir(), MaxTotalBytes: MaxMaterializedBytes}
+	var m rawsync.CanonicalManifest
+	var got ParsedManifest
+	w := Worker{Materializer: mat, Parser: p, Manifests: manifestSourceFunc(func(context.Context, JobLease) (rawsync.CanonicalManifest, error) { return m, nil }), Projection: projectionSinkFunc(func(_ context.Context, _ JobLease, _ rawsync.CanonicalManifest, p ParsedManifest) error {
+		got = p
+		return nil
+	})}
+	record := func(i int, parent, role, body string) string {
+		return fmt.Sprintf(`{"type":"%s","uuid":"m%d","parentUuid":"%s","sessionId":"session","timestamp":"2026-01-01T00:00:%02dZ","message":{"role":"%s","content":"%s"}}`+"\n", role, i, parent, i, role, body)
+	}
+	add := func(text string) rawsync.ObjectRef {
+		b := []byte(text)
+		ref := objectRefForBytes(t, b)
+		store.objects[ref] = b
+		return ref
+	}
+	prefix := record(0, "", "user", "hello")
+	for i := 1; i <= 10; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		prefix += record(i, fmt.Sprintf("m%d", i-1), role, "turn")
+	}
+	a := add(prefix)
+	b := add(record(11, "m10", "assistant", strings.Repeat("r", 60_265-len(record(11, "m10", "assistant", "")))))
+	sidecar := add("retained output")
+	companions := 1
+	if os.Getenv("AGENTSVIEW_TEST_LARGE_APPEND") == "1" {
+		companions = 146
+		sidecar = add(strings.Repeat("x", 2600000))
+	}
+	c := add(record(12, "m11", "user", "question"))
+	fork := add(record(13, "m0", "user", "branch"))
+	run := func(refs []rawsync.ObjectRef, hit bool) {
+		t.Helper()
+		e := rawsync.Entry{Path: "project/session.jsonl", Type: "file", Objects: refs}
+		for _, ref := range refs {
+			e.Length += ref.Length
+		}
+		entries := []rawsync.Entry{e}
+		for j := range companions {
+			entries = append(entries, rawsync.Entry{Path: fmt.Sprintf("project/session/tool-results/%03d.txt", j), Type: "file", Length: sidecar.Length, Objects: []rawsync.ObjectRef{sidecar}})
+		}
+		m = parserTestManifest(t, parser.AgentClaude, "/canonical/project/session.jsonl", entries)
+		start := time.Now()
+		store.opened = nil
+		stage, err := w.runPipeline(t.Context(), JobLease{Identity: m.Identity, ManifestID: m.ManifestID, ProcessingVersion: "v1"})
+		require.NoError(t, err, stage)
+		if hit {
+			require.Equal(t, refs[len(refs)-1:], store.opened)
+		} else {
+			require.GreaterOrEqual(t, len(store.opened), len(refs)+companions)
+		}
+		duration := time.Since(start)
+		start = time.Now()
+		full, _, err := w.parseFull(t.Context(), m)
+		require.NoError(t, err)
+		if hit {
+			t.Logf("append %d bytes, full %d bytes, worker %v, full parse %v", refs[len(refs)-1].Length, e.Length+int64(companions)*sidecar.Length, duration, time.Since(start))
+		}
+		full.proof = nil
+		require.Equal(t, full, got)
+	}
+	run([]rawsync.ObjectRef{a}, false)
+	require.NotNil(t, w.appends.load())
+	run([]rawsync.ObjectRef{a, b}, true)
+	run([]rawsync.ObjectRef{a, b, c}, true)
+	run([]rawsync.ObjectRef{a, b, c, fork}, false)
+	require.Len(t, got.Outcome.Results, 2)
+	run([]rawsync.ObjectRef{add(strings.Replace(prefix, "hello", "other", 1)), b}, false)
+}

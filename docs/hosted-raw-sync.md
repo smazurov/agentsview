@@ -295,6 +295,16 @@ required.
 | Child CPU / open descriptors                 | 30 seconds / 64                                  |
 | Manifest bytes / entries / object references | 1 MiB / 4,096 / 16,384                           |
 
+For Claude Code, a worker can parse just the appended objects when the
+transcript continues a single message chain and all companion files stay
+unchanged. The worker keeps one compressed parser result in memory after
+publication, up to 16 MiB compressed and 64 MiB before compression. This
+temporary copy can include tool content even when the archive omits it.
+Restarting the worker discards the copy. Forks, rewrites, unsupported records
+and missing checkpoints trigger a full parse. The source size limit still
+applies to the whole capture, and PostgreSQL still publishes a complete
+revision.
+
 Custody can accept files larger than the materialization limit. Those captures
 stay retained, though this worker cannot project them. If a selected generation
 hits the materialization or parser-output byte limit, it fails immediately with

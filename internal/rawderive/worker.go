@@ -133,6 +133,7 @@ type WorkerConfig struct {
 
 // Worker processes bounded batches of leased raw parse jobs.
 type Worker struct {
+	appends           appendCache
 	Queue             JobQueue
 	Manifests         ManifestSource
 	Materializer      SourceMaterializer
@@ -378,11 +379,36 @@ func (w *Worker) runPipeline(
 	if manifest.ManifestID != lease.ManifestID || manifest.Identity != lease.Identity {
 		return "manifest", fmt.Errorf("%w: loaded manifest does not match its lease", rawsync.ErrInvalid)
 	}
+	parsed, hit, err := w.tryAppend(ctx, manifest, lease.ProcessingVersion)
+	if err != nil {
+		return "materialize", err
+	}
+	if !hit {
+		parsed, stage, err = w.parseFull(ctx, manifest)
+		if err != nil {
+			return stage, err
+		}
+	}
+	next := makeCheckpoint(manifest, lease.ProcessingVersion, parsed)
+	parsed.proof = nil
+	if err := w.Projection.Project(ctx, lease, manifest, parsed); err != nil {
+		return "projection", err
+	}
+	if primaryClaudeEntry(manifest) >= 0 || manifest.Manifest.Kind == rawsync.ManifestTombstone {
+		w.appends.mu.Lock()
+		w.appends.last = next
+		w.appends.mu.Unlock()
+	}
+	return "", nil
+}
+
+func (w *Worker) parseFull(ctx context.Context, manifest rawsync.CanonicalManifest) (parsed ParsedManifest, stage string, resultErr error) {
+	var err error
 	var materialized *Materialization
 	if manifest.Manifest.Kind != rawsync.ManifestTombstone {
 		materialized, err = w.Materializer.Materialize(ctx, manifest)
 		if err != nil {
-			return "materialize", err
+			return ParsedManifest{}, "materialize", err
 		}
 	}
 	var cleanupReported bool
@@ -402,20 +428,21 @@ func (w *Worker) runPipeline(
 			}
 		}()
 	}
-	parsed, err := w.Parser.Parse(ctx, manifest, materialized)
+	if isolated, ok := w.Parser.(*SubprocessParser); ok && primaryClaudeEntry(manifest) >= 0 {
+		parsed, err = isolated.parseSnapshot(ctx, manifest, materialized, true)
+	} else {
+		parsed, err = w.Parser.Parse(ctx, manifest, materialized)
+	}
 	if err != nil {
-		return "parse", err
+		return ParsedManifest{}, "parse", err
 	}
 	if materialized != nil {
 		if err := materialized.Cleanup(); err != nil {
 			cleanupReported = true
-			return "materialize", fmt.Errorf("cleaning raw materialization: %w", err)
+			return ParsedManifest{}, "materialize", fmt.Errorf("cleaning raw materialization: %w", err)
 		}
 	}
-	if err := w.Projection.Project(ctx, lease, manifest, parsed); err != nil {
-		return "projection", err
-	}
-	return "", nil
+	return parsed, "", nil
 }
 
 // startHeartbeat renews the leased job on a fixed cadence until the
