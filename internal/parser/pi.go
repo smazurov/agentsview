@@ -156,27 +156,22 @@ func parsePiLikeSessionContext(
 		case "message":
 			role := gjson.Get(line, "message.role").Str
 			switch role {
-			case "user", "bashExecution":
+			case "user", "bashExecution", "assistant":
 				parent := resolveVisibleAncestor(parentID)
-				var rows []ParsedMessage
-				if role == "bashExecution" {
-					if gjson.Get(line, "message.excludeFromContext").Bool() {
-						if entryID != "" {
-							visibleAncestorByID[entryID] = parent
-						}
-						continue
+				if role == "bashExecution" && gjson.Get(line, "message.excludeFromContext").Bool() {
+					if entryID != "" {
+						visibleAncestorByID[entryID] = parent
 					}
-					rows = parsePiBashExecution(line, ordinal, entryID, parent)
-				} else {
-					rows = parsePiUserMessages(line, ordinal, entryID, parent)
+					continue
+				}
+				rows := parsePiConversation(ctx, line, role, ordinal, &currentModel, currentEffort, entryID, parent, cwd)
+				if len(rows) == 0 {
+					continue
 				}
 				for _, row := range rows {
-					if !row.IsSystem && row.SourceSubtype != SourceSubtypeToolResult {
+					if role != "assistant" && piCountsUser(row) {
 						if firstMessage == "" && row.Content != "" {
-							firstMessage = truncate(
-								strings.ReplaceAll(row.Content, "\n", " "),
-								300,
-							)
+							firstMessage = truncate(strings.ReplaceAll(row.Content, "\n", " "), 300)
 						}
 						userCount++
 					}
@@ -184,29 +179,11 @@ func parsePiLikeSessionContext(
 					ordinal++
 				}
 				if entryID != "" {
-					// Later entries parent onto the last emitted row.
+					if role == "assistant" {
+						assistantByID[entryID] = len(messages) - 1
+					}
 					visibleAncestorByID[entryID] = rows[len(rows)-1].SourceUUID
 				}
-
-			case "assistant":
-				sourceParentUUID := resolveVisibleAncestor(parentID)
-				msg := parsePiAssistantMessage(
-					ctx, line, ordinal, currentModel, currentEffort,
-					entryID, sourceParentUUID, cwd,
-				)
-				if msg == nil {
-					continue
-				}
-				if msg.Model != "" {
-					currentModel = msg.Model
-				}
-				messages = append(messages, *msg)
-				if entryID != "" {
-					assistantByID[entryID] = len(messages) - 1
-					visibleAncestorByID[entryID] = entryID
-				}
-				ordinal++
-
 			case "toolResult":
 				sourceParentUUID := resolveVisibleAncestor(parentID)
 				msg := parsePiToolResultMessage(
@@ -1247,4 +1224,26 @@ func (read piHeaderLookup) transcriptID(path string, strict bool) string {
 		return id
 	}
 	return strings.TrimSuffix(filepath.Base(path), ".jsonl")
+}
+
+func piCountsUser(m ParsedMessage) bool {
+	return !m.IsSystem && m.SourceSubtype != SourceSubtypeToolResult
+}
+
+func parsePiConversation(ctx context.Context, line, role string, ordinal int, model *string, effort, id, parent, cwd string) []ParsedMessage {
+	switch role {
+	case "user":
+		return parsePiUserMessages(line, ordinal, id, parent)
+	case "bashExecution":
+		return parsePiBashExecution(line, ordinal, id, parent)
+	case "assistant":
+		msg := parsePiAssistantMessage(ctx, line, ordinal, *model, effort, id, parent, cwd)
+		if msg != nil {
+			if msg.Model != "" {
+				*model = msg.Model
+			}
+			return []ParsedMessage{*msg}
+		}
+	}
+	return nil
 }

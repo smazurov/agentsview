@@ -3,7 +3,12 @@ package parser
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding"
+	"encoding/hex"
+	"hash"
 	"io"
+	"os"
 )
 
 // HostedAppendProof is private to the isolated parser and its bounded cache.
@@ -40,7 +45,31 @@ func HostedAppends(agent AgentType) HostedAppender {
 	return nil
 }
 
-func appendScanner(reader io.Reader) *bufio.Scanner {
+// The source is immutable inside the sandbox. Hash exactly the bytes
+// consumed by the parser, including line endings and ignored records.
+type appendStream struct {
+	*bufio.Scanner
+	file *os.File
+	info os.FileInfo
+	h    hash.Hash
+}
+
+func openAppendStream(path string, prior *HostedAppendProof) *appendStream {
+	h := sha256.New()
+	if prior != nil && h.(encoding.BinaryUnmarshaler).UnmarshalBinary(prior.HashState) != nil {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil
+	}
+	reader := io.TeeReader(f, h)
+
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(nil, 4<<20)
 	scanner.Split(func(data []byte, eof bool) (int, []byte, error) {
@@ -50,7 +79,26 @@ func appendScanner(reader io.Reader) *bufio.Scanner {
 		}
 		return advance, token, err
 	})
-	return scanner
+	return &appendStream{scanner, f, info, h}
+}
+
+func (s *appendStream) finish(p *HostedAppendProof, file *FileInfo) *HostedAppendProof {
+	if s.Err() != nil {
+		return nil
+	}
+	digest := hex.EncodeToString(s.h.Sum(nil))
+	if file.Hash != "" && digest != file.Hash {
+		return nil
+	}
+	state, err := s.h.(encoding.BinaryMarshaler).MarshalBinary()
+	if err != nil {
+		return nil
+	}
+	p.HashState = state
+	file.Hash = digest
+	file.Size = s.info.Size()
+	file.Mtime = s.info.ModTime().UnixNano()
+	return p
 }
 
 type singleTranscript struct{}

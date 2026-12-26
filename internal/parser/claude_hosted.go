@@ -7,8 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"io"
-	"os"
 	"slices"
 	"strings"
 
@@ -20,29 +18,18 @@ type claudeAppend struct{}
 func (claudeAppend) AcceptSource(bound bool, _ int) bool { return bound }
 
 func (claudeAppend) Check(ctx context.Context, path string, r ParseResult, prefix *HostedAppendProof) *HostedAppendProof {
-	var prior []byte
-	if prefix != nil {
-		prior = prefix.HashState
-	}
 	s := r.Session
 	if s.Agent != AgentClaude || s.IsTruncated || s.MalformedLines != 0 || len(r.Messages) == 0 || s.MessageCount != len(r.Messages) || s.ParentSessionID != "" || s.RelationshipType != "" || s.ClaudeLinearParse == nil || len(s.ClaudeSubagentSources) != 0 {
 		return nil
 	}
-	if len(prior) == 0 && (*s.ClaudeLinearParse || s.FirstMessage == "" || s.UserMessageCount == 0) {
+	if prefix == nil && (*s.ClaudeLinearParse || s.FirstMessage == "" || s.UserMessageCount == 0) {
 		return nil
 	}
-	f, err := os.Open(path)
-	if err != nil {
+	scanner := openAppendStream(path, prefix)
+	if scanner == nil {
 		return nil
 	}
-	defer f.Close()
-	h := sha256.New()
-	if len(prior) > 0 && h.(encoding.BinaryUnmarshaler).UnmarshalBinary(prior) != nil {
-		return nil
-	}
-	// Keep proof generation optional even for records larger than the
-	// append scanner's budget. The full parser has its own line limit.
-	scanner := appendScanner(io.TeeReader(f, h))
+	defer scanner.file.Close()
 	proof := new(HostedAppendProof)
 	i := 0
 	for scanner.Scan() {
@@ -51,7 +38,7 @@ func (claudeAppend) Check(ctx context.Context, path string, r ParseResult, prefi
 		}
 		line := scanner.Bytes()
 		kind := gjson.GetBytes(line, "type").Str
-		if len(prior) == 0 {
+		if prefix == nil {
 			switch kind {
 			case "progress", "file-history-snapshot", "ai-title", "custom-title", "cost-state", "pr-link", "queue-operation", "agent-setting":
 				continue
@@ -69,22 +56,21 @@ func (claudeAppend) Check(ctx context.Context, path string, r ParseResult, prefi
 		} else if msg.SourceParentUUID != r.Messages[i-1].SourceUUID {
 			return nil
 		}
-		if len(prior) > 0 && !plainClaudeAppend(line, s.ID, msg) {
+		if prefix != nil && !plainClaudeAppend(line, s.ID, msg) {
 			return nil
 		}
 		i++
 	}
-	if scanner.Err() != nil || i != len(r.Messages) {
+	if i != len(r.Messages) {
 		return nil
 	}
-	if len(prior) == 0 && (proof.Parent != "" || hex.EncodeToString(h.Sum(nil)) != s.File.Hash) {
-		return nil
+	if prefix == nil {
+		if proof.Parent != "" || s.File.Hash == "" {
+			return nil
+		}
+		return scanner.finish(proof, &s.File)
 	}
-	proof.HashState, err = h.(encoding.BinaryMarshaler).MarshalBinary()
-	if err != nil {
-		return nil
-	}
-	return proof
+	return scanner.finish(proof, &FileInfo{})
 }
 
 func plainClaudeAppend(line []byte, id string, msg ParsedMessage) bool {
@@ -152,15 +138,9 @@ func (claudeAppend) Join(ctx context.Context, base *ParseResult, tail ParseResul
 	for i := len(base.Messages); i < len(messages); i++ {
 		messages[i].Ordinal = i
 	}
-	first, users, err := firstMessageAndUserCountContext(ctx, messages)
-	if err != nil {
+	if summarizeClaudeMessages(ctx, s, messages, tail.Messages) != nil {
 		return false
 	}
-	if err = accumulateMessageTokenUsageContext(ctx, s, tail.Messages); err != nil {
-		return false
-	}
-	s.FirstMessage, s.UserMessageCount, s.MessageCount = first, users, len(messages)
-	s.LaunchedRuns = launchedRuns(messages)
 	s.TerminationStatus = Classify(messages, claudeStopReason(messages), false)
 	s.File.Size += t.File.Size
 	s.File.Mtime = t.File.Mtime

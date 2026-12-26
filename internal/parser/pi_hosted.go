@@ -2,11 +2,6 @@ package parser
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding"
-	"encoding/hex"
-	"io"
-	"os"
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -21,13 +16,11 @@ func (piAppend) Check(ctx context.Context, path string, r ParseResult, _ *Hosted
 	if !eligibleTranscript(r) {
 		return nil
 	}
-	f, err := os.Open(path)
-	if err != nil {
+	scan := openAppendStream(path, nil)
+	if scan == nil {
 		return nil
 	}
-	defer f.Close()
-	h := sha256.New()
-	scan := appendScanner(io.TeeReader(f, h))
+	defer scan.file.Close()
 	if !scan.Scan() {
 		return nil
 	}
@@ -52,17 +45,10 @@ func (piAppend) Check(ctx context.Context, path string, r ParseResult, _ *Hosted
 		p.Parent = id
 		p.Ordinal++
 	}
-	if scan.Err() != nil || p.Ordinal != len(r.Messages) {
+	if p.Ordinal != len(r.Messages) || r.Session.File.Hash == "" {
 		return nil
 	}
-	if hex.EncodeToString(h.Sum(nil)) != r.Session.File.Hash {
-		return nil
-	}
-	p.HashState, err = h.(encoding.BinaryMarshaler).MarshalBinary()
-	if err != nil {
-		return nil
-	}
-	return p
+	return scan.finish(p, &r.Session.File)
 }
 
 func piContinuation(row gjson.Result, parent string) bool {
@@ -73,21 +59,11 @@ func piContinuation(row gjson.Result, parent string) bool {
 
 func (piAppend) Resume(ctx context.Context, path string, p HostedAppendProof) (ParseResult, *HostedAppendProof) {
 	var r ParseResult
-	f, err := os.Open(path)
-	if err != nil {
+	scan := openAppendStream(path, &p)
+	if scan == nil {
 		return r, nil
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return r, nil
-	}
-	r.Session.File = FileInfo{Size: info.Size(), Mtime: info.ModTime().UnixNano()}
-	h := sha256.New()
-	if h.(encoding.BinaryUnmarshaler).UnmarshalBinary(p.HashState) != nil {
-		return r, nil
-	}
-	scan := appendScanner(io.TeeReader(f, h))
+	defer scan.file.Close()
 	for scan.Scan() {
 		line := scan.Text()
 		row := gjson.Parse(line)
@@ -95,23 +71,17 @@ func (piAppend) Resume(ctx context.Context, path string, p HostedAppendProof) (P
 			return r, nil
 		}
 		id := row.Get("id").Str
-		var m ParsedMessage
-		if row.Get("message.role").Str == "user" {
-			rows := parsePiUserMessages(line, p.Ordinal, id, p.Parent)
-			if len(rows) != 1 || rows[0].IsSystem || rows[0].SourceSubtype == SourceSubtypeToolResult {
+		role := row.Get("message.role").Str
+		rows := parsePiConversation(ctx, line, role, p.Ordinal, &p.Model, "", id, p.Parent, p.Cwd)
+		if len(rows) != 1 {
+			return r, nil
+		}
+		m := rows[0]
+		if role == "user" {
+			if !piCountsUser(m) {
 				return r, nil
 			}
-			m = rows[0]
 			r.Session.UserMessageCount++
-		} else {
-			msg := parsePiAssistantMessage(ctx, line, p.Ordinal, p.Model, "", id, p.Parent, p.Cwd)
-			if msg == nil {
-				return r, nil
-			}
-			m = *msg
-			if m.Model != "" {
-				p.Model = m.Model
-			}
 		}
 		if m.Timestamp.IsZero() || m.SourceUUID != id || m.HasToolUse || len(m.ToolResults) > 0 {
 			return r, nil
@@ -121,15 +91,10 @@ func (piAppend) Resume(ctx context.Context, path string, p HostedAppendProof) (P
 		p.Parent = id
 		p.Ordinal++
 	}
-	if scan.Err() != nil {
+	if len(r.Messages) == 0 {
 		return r, nil
 	}
-	p.HashState, err = h.(encoding.BinaryMarshaler).MarshalBinary()
-	if err != nil {
-		return r, nil
-	}
-	r.Session.File.Hash = hex.EncodeToString(h.Sum(nil))
-	return r, &p
+	return r, scan.finish(&p, &r.Session.File)
 }
 
 func (piAppend) Join(ctx context.Context, base *ParseResult, tail ParseResult, p HostedAppendProof) bool {

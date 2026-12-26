@@ -1950,17 +1950,6 @@ func parseLinear(
 		return nil, err
 	}
 
-	// Promoted system messages carry Role=user so role-keyed analytics
-	// ignore them, but they are not real user turns;
-	// firstMessageAndUserCountContext skips them when computing
-	// user_message_count / first_message. It also skips leading
-	// /clear and /effort command envelopes so the sidebar shows
-	// the next real message instead of the command.
-	firstMsg, userCount, err := firstMessageAndUserCountContext(ctx, messages)
-	if err != nil {
-		return nil, err
-	}
-
 	linear := true
 	sess := ParsedSession{
 		ID:                sessionID,
@@ -1968,18 +1957,14 @@ func parseLinear(
 		Machine:           machine,
 		Agent:             AgentClaude,
 		ParentSessionID:   parentSessionID,
-		FirstMessage:      firstMsg,
 		StartedAt:         startedAt,
 		EndedAt:           endedAt,
-		MessageCount:      len(messages),
-		UserMessageCount:  userCount,
 		File:              fileInfo,
 		ClaudeLinearParse: &linear,
 	}
 	meta.applyTo(&sess)
 	sess.StartCwd = firstOwnCwd(entries)
-	sess.LaunchedRuns = launchedRuns(messages)
-	if err := accumulateMessageTokenUsageContext(ctx, &sess, messages); err != nil {
+	if err := summarizeClaudeMessages(ctx, &sess, messages, messages); err != nil {
 		return nil, err
 	}
 
@@ -2164,11 +2149,6 @@ func parseDAG(
 			return nil, nil, err
 		}
 
-		firstMsg, userCount, err := firstMessageAndUserCountContext(ctx, messages)
-		if err != nil {
-			return nil, nil, err
-		}
-
 		sid := sessionID
 		pSID := b.parentID
 		relType := RelationshipType("")
@@ -2189,20 +2169,14 @@ func parseDAG(
 			Agent:             AgentClaude,
 			ParentSessionID:   pSID,
 			RelationshipType:  relType,
-			FirstMessage:      firstMsg,
 			StartedAt:         startedAt,
 			EndedAt:           endedAt,
-			MessageCount:      len(messages),
-			UserMessageCount:  userCount,
 			File:              fileInfo,
 			ClaudeLinearParse: &linear,
 		}
 		meta.applyTo(&sess)
-		sess.LaunchedRuns = launchedRuns(messages)
 		sess.StartCwd = firstOwnCwd(branchEntries)
-		if err := accumulateMessageTokenUsageContext(
-			ctx, &sess, messages,
-		); err != nil {
+		if err := summarizeClaudeMessages(ctx, &sess, messages, messages); err != nil {
 			return nil, nil, err
 		}
 
@@ -4152,4 +4126,25 @@ func isClaudeSystemMessage(content string) bool {
 		return true
 	}
 	return strings.HasPrefix(trimmed, "<local-command-")
+}
+
+// A resumed session already includes usage for its prefix. Classification
+// still depends on the complete sequence of messages.
+func summarizeClaudeMessages(ctx context.Context, s *ParsedSession, messages, added []ParsedMessage) error {
+	// Promoted system messages carry Role=user so role-keyed analytics
+	// ignore them, but they are not real user turns;
+	// firstMessageAndUserCountContext skips them when computing
+	// user_message_count / first_message. It also skips leading
+	// /clear and /effort command envelopes so the sidebar shows
+	// the next real message instead of the command.
+	first, users, err := firstMessageAndUserCountContext(ctx, messages)
+	if err != nil {
+		return err
+	}
+	if err = accumulateMessageTokenUsageContext(ctx, s, added); err != nil {
+		return err
+	}
+	s.FirstMessage, s.UserMessageCount, s.MessageCount = first, users, len(messages)
+	s.LaunchedRuns = launchedRuns(messages)
+	return nil
 }
