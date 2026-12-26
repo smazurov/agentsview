@@ -399,7 +399,7 @@ func (w *Worker) runPipeline(
 	if err != nil {
 		return "projection", err
 	}
-	if primaryClaudeEntry(manifest) >= 0 || manifest.Manifest.Kind == rawsync.ManifestTombstone {
+	if primaryAppendEntry(manifest) >= 0 || manifest.Manifest.Kind == rawsync.ManifestTombstone {
 		w.appends.mu.Lock()
 		w.appends.last = next
 		w.appends.mu.Unlock()
@@ -433,7 +433,7 @@ func (w *Worker) parseFull(ctx context.Context, manifest rawsync.CanonicalManife
 			}
 		}()
 	}
-	if isolated, ok := w.Parser.(*SubprocessParser); ok && primaryClaudeEntry(manifest) >= 0 {
+	if isolated, ok := w.Parser.(*SubprocessParser); ok && primaryAppendEntry(manifest) >= 0 {
 		parsed, err = isolated.parseSnapshot(ctx, manifest, materialized, true)
 	} else {
 		parsed, err = w.Parser.Parse(ctx, manifest, materialized)

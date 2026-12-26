@@ -102,7 +102,7 @@ func fingerprintMessages(messages []db.Message) ([]byte, error) {
 
 func encodeRevision(ctx context.Context, tx *sql.Tx, p ingest.PreparedSession, previous rawBranch, version string, full []byte) ([]byte, []byte, messagePrefix, error) {
 	var prefix messagePrefix
-	if p.Session.Agent != string(parser.AgentClaude) || len(p.Messages) == 0 {
+	if parser.HostedAppends(parser.AgentType(p.Session.Agent)) == nil || len(p.Messages) == 0 {
 		return full, nil, prefix, nil
 	}
 	fingerprint, err := fingerprintMessages(p.Messages)
@@ -115,6 +115,11 @@ func encodeRevision(ctx context.Context, tx *sql.Tx, p ingest.PreparedSession, p
 	var prior []byte
 	var canMove bool
 	if err = tx.QueryRowContext(ctx, `SELECT message_fingerprint,has_column_privilege('messages','session_id','UPDATE') FROM raw_content_revisions WHERE session_id=$1 AND group_id=$2`, previous.Session, previous.Group).Scan(&prior, &canMove); err != nil {
+		// Row-level security can hide the prior revision. Its fingerprint
+		// is optional, so publish the new revision independently.
+		if errors.Is(err, sql.ErrNoRows) {
+			return full, fingerprint, prefix, nil
+		}
 		return nil, nil, prefix, err
 	}
 	if len(prior) != len(fingerprint) || prior[0] >= maxDeltaDepth {

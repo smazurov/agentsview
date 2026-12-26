@@ -1,7 +1,6 @@
 package parser
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding"
@@ -16,16 +15,15 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// ClaudeAppendProof is produced inside the parser sandbox. A suffix must
-// continue a single chain, with no records that edit earlier messages.
-type ClaudeAppendProof struct {
-	HashState []byte
-	Parent    string
-}
+type claudeAppend struct{}
 
-// CheckClaudeAppend verifies a one-to-one mapping between records and
-// messages. A missing proof only disables reuse of this generation.
-func CheckClaudeAppend(ctx context.Context, path string, r ParseResult, prior []byte) *ClaudeAppendProof {
+func (claudeAppend) AcceptSource(bound bool, _ int) bool { return bound }
+
+func (claudeAppend) Check(ctx context.Context, path string, r ParseResult, prefix *HostedAppendProof) *HostedAppendProof {
+	var prior []byte
+	if prefix != nil {
+		prior = prefix.HashState
+	}
 	s := r.Session
 	if s.Agent != AgentClaude || s.IsTruncated || s.MalformedLines != 0 || len(r.Messages) == 0 || s.MessageCount != len(r.Messages) || s.ParentSessionID != "" || s.RelationshipType != "" || s.ClaudeLinearParse == nil || len(s.ClaudeSubagentSources) != 0 {
 		return nil
@@ -44,16 +42,8 @@ func CheckClaudeAppend(ctx context.Context, path string, r ParseResult, prior []
 	}
 	// Keep proof generation optional even for records larger than the
 	// append scanner's budget. The full parser has its own line limit.
-	scanner := bufio.NewScanner(io.TeeReader(f, h))
-	scanner.Buffer(nil, 4<<20)
-	scanner.Split(func(data []byte, eof bool) (int, []byte, error) {
-		advance, token, err := bufio.ScanLines(data, eof)
-		if eof && advance > 0 && data[advance-1] != '\n' {
-			return 0, nil, io.ErrUnexpectedEOF
-		}
-		return advance, token, err
-	})
-	proof := new(ClaudeAppendProof)
+	scanner := appendScanner(io.TeeReader(f, h))
+	proof := new(HostedAppendProof)
 	i := 0
 	for scanner.Scan() {
 		if ctx.Err() != nil {
@@ -123,9 +113,9 @@ func plainClaudeAppend(line []byte, id string, msg ParsedMessage) bool {
 	return true
 }
 
-// JoinClaudeAppend builds the same complete snapshot the hosted publisher
+// Join builds the same complete snapshot the hosted publisher
 // accepts. Never mutate the prefix until all cross-boundary checks pass.
-func JoinClaudeAppend(ctx context.Context, base *ParseResult, tail ParseResult, proof ClaudeAppendProof) bool {
+func (claudeAppend) Join(ctx context.Context, base *ParseResult, tail ParseResult, proof HostedAppendProof) bool {
 	s, t := &base.Session, tail.Session
 	if len(base.Messages) == 0 || len(tail.Messages) == 0 ||
 		s.ID != t.ID || s.File.Path != t.File.Path || s.Machine != t.Machine || s.Project != t.Project ||

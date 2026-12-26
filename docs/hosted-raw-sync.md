@@ -295,10 +295,19 @@ required.
 | Child CPU / open descriptors                 | 30 seconds / 64                                  |
 | Manifest bytes / entries / object references | 1 MiB / 4,096 / 16,384                           |
 
-For Claude Code, the worker can parse just the new objects when ordinary
-messages continue a single chain and all companion files stay unchanged.
-Forks, rewrites, unsupported records and missing or damaged checkpoints
-trigger a full parse. The size limit applies to the whole capture.
+The worker can parse just the new objects when a capture retains every
+previous object in order and ends on a complete JSONL record. Eligibility
+depends on the provider.
+
+- Claude Code messages must continue a single chain with unchanged companions.
+- Codex needs a single uncompressed rollout and a resumable parser cursor.
+  New records must be ordinary user or assistant response items.
+- Pi needs one V2 transcript with a linear chain of message IDs. Each new
+  message must point to the previous entry. Metadata and tool result rows
+  require a full parse.
+
+Other providers, forks, rewrites, unsupported records and missing or damaged
+checkpoints use a full parse. The size limit applies to the whole capture.
 
 Each worker caches one compressed parser result in memory, up to 16 MiB
 compressed and 64 MiB before compression. A full archive that keeps tool

@@ -27,12 +27,12 @@ type appendCache struct {
 type appendCheckpoint struct {
 	manifest rawsync.CanonicalManifest
 	version  string
-	proof    parser.ClaudeAppendProof
+	proof    parser.HostedAppendProof
 	data     []byte
 }
 
-func primaryClaudeEntry(m rawsync.CanonicalManifest) int {
-	if m.Manifest.Provider != parser.AgentClaude || m.Manifest.Kind != rawsync.ManifestSnapshot {
+func primaryAppendEntry(m rawsync.CanonicalManifest) int {
+	if parser.HostedAppends(m.Manifest.Provider) == nil || m.Manifest.Kind != rawsync.ManifestSnapshot {
 		return -1
 	}
 	index := -1
@@ -40,7 +40,7 @@ func primaryClaudeEntry(m rawsync.CanonicalManifest) int {
 		// Project-level siblings can change fork lineage even if the
 		// sibling itself is unchanged.
 		if strings.HasSuffix(e.Path, ".jsonl") {
-			if !SourceKeyEndsWithEntry(m.Manifest.SourceKey, e.Path) {
+			if !parser.HostedAppends(m.Manifest.Provider).AcceptSource(SourceKeyEndsWithEntry(m.Manifest.SourceKey, e.Path), len(m.Manifest.Entries)) {
 				return -1
 			}
 			if index >= 0 {
@@ -59,8 +59,8 @@ func (c *appendCheckpoint) suffix(m rawsync.CanonicalManifest, version string, l
 		return rawsync.CanonicalManifest{}, false
 	}
 	a, b := c.manifest.Manifest, m.Manifest
-	i := primaryClaudeEntry(m)
-	if i < 0 || a.ConfiguredRootID != b.ConfiguredRootID || a.SourceKey != b.SourceKey || a.SchemaVersion != b.SchemaVersion || len(a.Entries) != len(b.Entries) {
+	i := primaryAppendEntry(m)
+	if i < 0 || a.Provider != b.Provider || primaryAppendEntry(c.manifest) != i || a.ConfiguredRootID != b.ConfiguredRootID || a.SourceKey != b.SourceKey || a.SchemaVersion != b.SchemaVersion || len(a.Entries) != len(b.Entries) {
 		return rawsync.CanonicalManifest{}, false
 	}
 	for j, e := range b.Entries {
@@ -102,8 +102,16 @@ func (b *checkpointBuffer) Write(p []byte) (int, error) {
 	return b.Buffer.Write(p)
 }
 
+func boundedProof(p *parser.HostedAppendProof) bool {
+	if p == nil || len(p.HashState) == 0 || len(p.HashState) > 256 {
+		return false
+	}
+	data, err := json.Marshal(p)
+	return err == nil && len(data) <= 256<<10
+}
+
 func makeCheckpoint(m rawsync.CanonicalManifest, version string, p ParsedManifest) *appendCheckpoint {
-	if p.proof == nil || len(p.proof.HashState) > 256 || len(p.proof.Parent) > 4096 || len(m.CanonicalJSON) > 1<<20 {
+	if !boundedProof(p.proof) || len(m.CanonicalJSON) > 1<<20 {
 		return nil
 	}
 	var b checkpointBuffer
@@ -118,7 +126,7 @@ func makeCheckpoint(m rawsync.CanonicalManifest, version string, p ParsedManifes
 func (w *Worker) tryAppend(ctx context.Context, m rawsync.CanonicalManifest, version string) (ParsedManifest, bool, error) {
 	p, ok := w.Parser.(*SubprocessParser)
 	mat, standard := w.Materializer.(Materializer)
-	if !ok || !standard || primaryClaudeEntry(m) < 0 {
+	if !ok || !standard || primaryAppendEntry(m) < 0 {
 		return ParsedManifest{}, false, nil
 	}
 	c := w.appends.load()
@@ -142,7 +150,7 @@ func (w *Worker) tryAppend(ctx context.Context, m rawsync.CanonicalManifest, ver
 	if err != nil {
 		return ParsedManifest{}, false, err
 	}
-	delta, parseErr := p.execute(ctx, tree.Root(), parserRequest{Checkpoint: true, Identity: tail.Identity, ManifestID: tail.ManifestID, CanonicalJSON: tail.CanonicalJSON, PrefixHash: c.proof.HashState})
+	delta, parseErr := p.execute(ctx, tree.Root(), parserRequest{Checkpoint: true, Identity: tail.Identity, ManifestID: tail.ManifestID, CanonicalJSON: tail.CanonicalJSON, Prefix: &c.proof})
 	if cleanupErr := tree.Cleanup(); cleanupErr != nil {
 		return ParsedManifest{}, false, errors.Join(cleanupErr, tree.Cleanup())
 	}
@@ -152,7 +160,7 @@ func (w *Worker) tryAppend(ctx context.Context, m rawsync.CanonicalManifest, ver
 	reader := flate.NewReader(bytes.NewReader(c.data))
 	defer reader.Close()
 	base, err := decodeParserOutcome(io.LimitReader(reader, checkpointWireLimit+1))
-	if err != nil || len(base.Outcome.Results) != 1 || !parser.JoinClaudeAppend(ctx, &base.Outcome.Results[0].Result, delta.Outcome.Results[0].Result, *delta.proof) {
+	if err != nil || len(base.Outcome.Results) != 1 || !parser.HostedAppends(m.Manifest.Provider).Join(ctx, &base.Outcome.Results[0].Result, delta.Outcome.Results[0].Result, *delta.proof) {
 		return ParsedManifest{}, false, ctx.Err()
 	}
 	base.proof = delta.proof
@@ -170,7 +178,7 @@ type checkpointHeader struct {
 	Version    string
 	ManifestID string
 	Manifest   []byte
-	Proof      parser.ClaudeAppendProof
+	Proof      parser.HostedAppendProof
 }
 
 // MaxCheckpointBytes includes the manifest, parser state and checksum.
@@ -202,11 +210,11 @@ func restoreCheckpoint(b []byte, id rawsync.AuthIdentity) *appendCheckpoint {
 		return nil
 	}
 	var h checkpointHeader
-	if json.Unmarshal(b[36:36+n], &h) != nil || len(h.Proof.HashState) == 0 || len(h.Proof.HashState) > 256 {
+	if json.Unmarshal(b[36:36+n], &h) != nil || !boundedProof(&h.Proof) {
 		return nil
 	}
 	m, err := rawsync.ParseCanonicalManifest(id, h.ManifestID, h.Manifest, rawsync.DefaultManifestLimits())
-	if err != nil || primaryClaudeEntry(m) < 0 {
+	if err != nil || primaryAppendEntry(m) < 0 {
 		return nil
 	}
 	return &appendCheckpoint{m, h.Version, h.Proof, b[36+n:]}

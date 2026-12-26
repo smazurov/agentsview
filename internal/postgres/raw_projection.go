@@ -437,7 +437,7 @@ func (s *RawProjectionStore) ProjectWithCheckpoint(ctx context.Context, lease ra
 			return err
 		}
 	}
-	if m.Manifest.Provider == parser.AgentClaude {
+	if parser.HostedAppends(m.Manifest.Provider) != nil {
 		if !s.keepCheckpoint(parsed) || !complete || parsed.Tombstone || len(checkpoint) > rawderive.MaxCheckpointBytes {
 			checkpoint = nil
 		}

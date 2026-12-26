@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/agentsview/internal/parser"
 	"go.kenn.io/agentsview/internal/rawsync"
+	"go.kenn.io/agentsview/internal/testjsonl"
 )
 
 func TestHostedClaudeAppend(t *testing.T) {
@@ -96,4 +98,83 @@ func TestHostedClaudeAppend(t *testing.T) {
 	run([]rawsync.ObjectRef{a, b, c, fork}, false)
 	require.Len(t, got.Outcome.Results, 2)
 	run([]rawsync.ObjectRef{add(strings.Replace(prefix, "hello", "other", 1)), b}, false)
+}
+
+func TestHostedNativeAppend(t *testing.T) {
+	p, err := NewSubprocessParser(20 * time.Second)
+	require.NoError(t, err)
+	if err = p.Preflight(t.Context()); err != nil {
+		if os.Getenv("RAW_SANDBOX_REQUIRED") == "1" {
+			require.NoError(t, err)
+		}
+		t.Skip("kernel isolation unavailable")
+	}
+	for _, agent := range []parser.AgentType{parser.AgentPi, parser.AgentCodex} {
+		t.Run(string(agent), func(t *testing.T) {
+			root := t.TempDir()
+			const id = "11111111-2222-4333-8444-555555555555"
+			path := filepath.Join(root, "rollout-2026-09-09T10-00-00-"+id+".jsonl")
+			stamp := func(i int) string { return fmt.Sprintf("2026-09-09T10:00:%02dZ", i) }
+			header := testjsonl.CodexSessionMetaJSON(id, "/work/project", "codex_cli_rs", stamp(0))
+			record := func(i int, role string) string {
+				if agent == parser.AgentCodex {
+					return testjsonl.CodexMsgJSON(role, fmt.Sprint("turn ", i), stamp(i)) + "\n"
+				}
+				parent := fmt.Sprintf("m%d", i-1)
+				if i == 1 {
+					parent = ""
+				}
+				return fmt.Sprintf(`{"type":"message","id":"m%d","parentId":"%s","timestamp":"%s","message":{"role":"%s","model":"test","content":[{"type":"text","text":"turn %d"}]}}`+"\n", i, parent, stamp(i), role, i)
+			}
+			fallback := `{"type":"event_msg","payload":{"type":"task_complete"},"timestamp":"2026-09-09T10:00:04Z"}` + "\n"
+			if agent == parser.AgentPi {
+				header = `{"type":"session","id":"demo","cwd":"/work/project"}`
+				fallback = strings.Replace(record(4, "assistant"), "m3", "m1", 1)
+			}
+			require.NoError(t, os.WriteFile(path, []byte(header+"\n"+record(1, "user")), 0600))
+			provider, ok := parser.NewProvider(agent, parser.ProviderConfig{Roots: []string{root}})
+			require.True(t, ok)
+			sources, err := provider.SourcesForChangedPath(t.Context(), parser.ChangedPathRequest{Path: path})
+			require.NoError(t, err)
+			require.Len(t, sources, 1)
+			m, objects := manifestFromCapturePlan(t, agent, provider, sources[0])
+			store := &materializerStore{objects: objects}
+			var got ParsedManifest
+			w := Worker{Materializer: Materializer{Store: store, BaseDir: t.TempDir(), MaxTotalBytes: MaxMaterializedBytes}, Parser: p, Manifests: manifestSourceFunc(func(context.Context, JobLease) (rawsync.CanonicalManifest, error) { return m, nil }), Projection: projectionSinkFunc(func(_ context.Context, _ JobLease, _ rawsync.CanonicalManifest, p ParsedManifest) error {
+				got = p
+				return nil
+			})}
+			for i, suffix := range []string{"", record(2, "assistant"), record(3, "user"), fallback} {
+				var ref rawsync.ObjectRef
+				if i > 0 {
+					cp := w.appends.load()
+					require.NotNil(t, cp)
+					w.appends.last = restoreCheckpoint(cp.marshal(), m.Identity)
+					require.NotNil(t, w.appends.last)
+					ref = objectRefForBytes(t, []byte(suffix))
+					store.objects[ref] = []byte(suffix)
+					next := m.Manifest
+					next.Entries = append([]rawsync.Entry(nil), next.Entries...)
+					e := &next.Entries[0]
+					e.Length += ref.Length
+					e.ModTimeNS++
+					e.Objects = append(e.Objects, ref)
+					m, err = rawsync.ValidateAndCanonicalize(m.Identity, next, rawsync.DefaultManifestLimits())
+					require.NoError(t, err)
+				}
+				store.opened = nil
+				stage, err := w.runPipeline(t.Context(), JobLease{Identity: m.Identity, ManifestID: m.ManifestID, ProcessingVersion: "v1"})
+				require.NoError(t, err, stage)
+				if i == 1 || i == 2 {
+					require.Equal(t, []rawsync.ObjectRef{ref}, store.opened)
+				} else {
+					require.GreaterOrEqual(t, len(store.opened), i+1)
+				}
+				full, _, err := w.parseFull(t.Context(), m)
+				require.NoError(t, err)
+				full.proof = nil
+				require.Equal(t, full, got)
+			}
+		})
+	}
 }

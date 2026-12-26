@@ -20,7 +20,7 @@ import (
 // ParsedManifest is the provider-owned normalized outcome for one raw source
 // generation. Tombstones intentionally carry an empty outcome.
 type ParsedManifest struct {
-	proof     *parser.ClaudeAppendProof
+	proof     *parser.HostedAppendProof
 	Outcome   parser.ParseOutcome
 	Tombstone bool
 	// ReplaceSessionContent requests full content replacement for emitted
@@ -819,6 +819,10 @@ func rewriteParseOutcome(outcome *parser.ParseOutcome, paths *stablePathMap, roo
 		// would otherwise differ on every reparse.
 		file.Inode = 0
 		file.Device = 0
+		file.ChangeTime = 0
+		// Hosted replay proves the prefix with immutable object references.
+		// The local mutable-file anchor has no meaning on a materialized tree.
+		outcome.Results[index].Result.CheckpointAnchorDigest = ""
 		if strings.Contains(file.Path, root) {
 			file.Path = paths.prefix + "source"
 		}

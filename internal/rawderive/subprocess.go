@@ -44,7 +44,7 @@ func NewSubprocessParser(wall time.Duration) (*SubprocessParser, error) {
 
 type parserRequest struct {
 	Checkpoint    bool
-	PrefixHash    []byte
+	Prefix        *parser.HostedAppendProof
 	Identity      rawsync.AuthIdentity
 	ManifestID    string
 	CanonicalJSON []byte
@@ -59,7 +59,7 @@ type wireMessageState struct {
 	TokenUsageNil bool
 }
 type wireOutcome struct {
-	Proof                 *parser.ClaudeAppendProof `json:",omitempty"`
+	Proof                 *parser.HostedAppendProof `json:",omitempty"`
 	Outcome               parser.ParseOutcome
 	Tombstone             bool
 	ReplaceSessionContent bool
@@ -404,15 +404,32 @@ func RunParserChild(args []string) (bool, int) {
 	if err != nil {
 		return true, 79
 	}
-	result, err := provider.Parse(context.Background(), m, tree)
-	if err != nil {
-		return true, 79
-	}
-	if i := primaryClaudeEntry(m); req.Checkpoint && i >= 0 && result.Outcome.ResultSetComplete && !result.Outcome.ForceReplace && len(result.Outcome.Results) == 1 && len(result.Outcome.SourceErrors) == 0 && len(result.Outcome.ExcludedSessionIDs) == 0 {
+	ctx := parser.WithoutFilesystemProjectDiscovery(context.Background())
+
+	var result ParsedManifest
+	i := primaryAppendEntry(m)
+	adapter := parser.HostedAppends(m.Manifest.Provider)
+	resumer, native := adapter.(parser.HostedResumer)
+	if req.Prefix != nil && i >= 0 && req.Checkpoint && native {
 		entry := m.Manifest.Entries[i]
-		r := result.Outcome.Results[0].Result
-		if r.Session.File.Path == m.Manifest.SourceKey && r.Session.File.Size == entry.Length {
-			result.proof = parser.CheckClaudeAppend(context.Background(), tree.entries[entry.Path], r, req.PrefixHash)
+		r, proof := resumer.Resume(ctx, tree.entries[entry.Path], *req.Prefix)
+		if proof == nil || r.Session.File.Size != entry.Length {
+			return true, 79
+		}
+		result.Outcome = parser.ParseOutcome{ResultSetComplete: true, Results: []parser.ParseResultOutcome{{Result: r, DataVersion: parser.DataVersionCurrent}}}
+		result.proof = proof
+	} else {
+		result, err = provider.Parse(ctx, m, tree)
+		if err != nil {
+			return true, 79
+		}
+		o := result.Outcome
+		if req.Checkpoint && i >= 0 && o.ResultSetComplete && len(o.Results) == 1 && len(o.SourceErrors) == 0 && len(o.ExcludedSessionIDs) == 0 && o.Results[0].RetryReason == "" {
+			entry := m.Manifest.Entries[i]
+			r := o.Results[0].Result
+			if r.Session.Agent == m.Manifest.Provider && r.Session.File.Size == entry.Length && (native || r.Session.File.Path == m.Manifest.SourceKey && !o.ForceReplace) {
+				result.proof = adapter.Check(ctx, tree.entries[entry.Path], r, req.Prefix)
+			}
 		}
 	}
 	output := &parserOutputWriter{dst: os.Stdout, remaining: parserOutputLimit}
