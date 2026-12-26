@@ -300,24 +300,29 @@ The worker can parse just the new objects when a capture retains every
 previous object in order and ends on a complete JSONL record. Eligibility
 depends on the provider.
 
-- Claude Code messages must continue a single chain with unchanged companions.
-- Codex needs a single uncompressed rollout and a resumable parser cursor.
-  New records must be ordinary user or assistant response items.
-- Pi needs one V2 transcript with a linear chain of message IDs. Each new
-  message must point to the previous entry. Metadata and tool result rows
-  require a full parse.
+- Claude Code can resume file-order sessions with the native incremental
+  parser, including inline tool calls and results. A streaming reply split
+  across captures, updated cost totals, late links or saved output references
+  require replay. Tree-ordered sessions still require a simple continuation.
+- Codex needs a single uncompressed rollout and a resumable cursor. An
+  unchanged session index can accompany it. Tool calls, results and usage
+  events can resume, including usage for an earlier assistant message.
+- Pi needs one V2 transcript with a linear chain of entry IDs. Tool results
+  and custom metadata retain the last visible conversation parent.
 
 Other providers, forks, rewrites, unsupported records and missing or damaged
 checkpoints use a full parse. The size limit applies to the whole capture.
 If the parser discovers a fork or unsupported record in the new objects,
-the worker starts a second sandbox for the full parse and skips the next
-append attempt for that source. Such updates can
+the worker starts a second sandbox for the full parse and saves a new
+checkpoint when eligible. Such updates can
 take longer than direct replay. Successful appends still decode the previous
 checkpoint and compress the updated result. The largest savings come from
 skipping unchanged source objects, especially large companion files.
 
-Each worker caches one compressed parser result in memory, up to 16 MiB
-compressed and 64 MiB before compression. A full archive that keeps tool
+Each worker caches up to four sources in memory, sharing 16 MiB of
+compressed results. Each result is limited to 64 MiB before compression. If compression exceeds the limit,
+the worker remembers just the manifest and skips compression for subsequent
+appends while that entry remains in memory. A full archive that keeps tool
 images can also save up to eight source checkpoints per tenant in PostgreSQL.
 Each checkpoint is limited to 18 MiB. New sources evict the oldest write
 when all slots are occupied. Each checkpoint includes the source manifest
@@ -325,7 +330,8 @@ and parsed content, including the recorded starting directory. Publication write
 corpus lock and commits it with the revision. A restarted worker can resume
 any retained source.
 Blocked tool categories and unclassified results under a category filter
-prevent persistence. Changing the policy invalidates the checkpoint without
+prevent persistence. With the default policy, even one Read or Glob call
+makes the session depend on the in-memory cache. Changing the policy invalidates the checkpoint without
 retroactively erasing retained data.
 
 PostgreSQL compares the entire normalized message prefix before storing an

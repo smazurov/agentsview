@@ -1,6 +1,8 @@
 package rawderive
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -50,4 +52,60 @@ func TestClaudeAppendRequiresSameInputs(t *testing.T) {
 	tail, ok := checkpoint.suffix(source(), "original", 14)
 	require.True(t, ok)
 	require.Equal(t, []rawsync.ObjectRef{suffix}, tail.Objects)
+}
+
+func TestHostedCodexIndexAndOversizedPrefix(t *testing.T) {
+	t.Parallel()
+	old, extra := objectRefForBytes(t, []byte("old")), objectRefForBytes(t, []byte("more"))
+	manifest := func(appendRow bool) rawsync.CanonicalManifest {
+		e := rawsync.Entry{Path: "sessions/rollout.jsonl", Type: "file", Length: 3, Objects: []rawsync.ObjectRef{old}, ModTimeNS: 10}
+		if appendRow {
+			e.Length += 4
+			e.Objects = append(e.Objects, extra)
+		}
+		return parserTestManifest(t, parser.AgentCodex, "codex:demo", []rawsync.Entry{
+			{Path: parser.CodexSessionIndexFilename, Type: "file", Length: 3, Objects: []rawsync.ObjectRef{old}, ModTimeNS: 20}, e,
+		})
+	}
+	cp := &appendCheckpoint{manifest: manifest(false), version: "v1"}
+	require.Nil(t, cp.marshal())
+	w := Worker{Parser: &SubprocessParser{}, Materializer: Materializer{MaxTotalBytes: 100}}
+	w.appends.last = cp
+	m := manifest(true)
+	_, status, err := w.tryAppend(t.Context(), m, "v1")
+	require.NoError(t, err)
+	require.Equal(t, appendOversized, status)
+	i := primaryAppendEntry(m)
+	require.GreaterOrEqual(t, i, 0)
+	m.Manifest.Entries[1-i].ModTimeNS++
+	_, ok := cp.suffix(m, "v1", 100)
+	require.False(t, ok)
+	m = manifest(true)
+	m.Manifest.Entries[i].ModTimeNS--
+	_, ok = cp.suffix(m, "v1", 100)
+	require.False(t, ok)
+}
+
+func TestHostedCacheSeparatesSourcesAndRejectsLegacyProof(t *testing.T) {
+	t.Parallel()
+	var cache appendCache
+	makeEntry := func(name string) *appendCheckpoint {
+		ref := objectRefForBytes(t, []byte("abc"))
+		m := parserTestManifest(t, parser.AgentPi, "/root/"+name, []rawsync.Entry{{Path: name, Type: "file", Length: 3, Objects: []rawsync.ObjectRef{ref}}})
+		cp := &appendCheckpoint{manifest: m, version: "v1", proof: parser.HostedAppendProof{HashState: []byte("abc")}, data: []byte("compressed")}
+		cache.store(m, cp)
+		return cp
+	}
+	a, b := makeEntry("a.jsonl"), makeEntry("b.jsonl")
+	require.Same(t, a, cache.lookup(a.manifest))
+	require.Same(t, b, cache.lookup(b.manifest))
+	wire := a.marshal()
+	require.NotNil(t, restoreCheckpoint(wire, a.manifest.Identity))
+	legacy := bytes.Replace(wire, []byte(`"Format":2`), []byte(`"Format":1`), 1)
+	sum := sha256.Sum256(legacy[32:])
+	copy(legacy, sum[:])
+	require.Nil(t, restoreCheckpoint(legacy, a.manifest.Identity))
+	cache.store(a.manifest, nil)
+	require.Nil(t, cache.lookup(a.manifest))
+	require.Same(t, b, cache.lookup(b.manifest))
 }

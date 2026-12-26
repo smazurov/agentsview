@@ -410,6 +410,9 @@ func RunParserChild(args []string) (bool, int) {
 	i := primaryAppendEntry(m)
 	adapter := parser.HostedAppends(m.Manifest.Provider)
 	resumer, native := adapter.(parser.HostedResumer)
+	if m.Manifest.Provider == parser.AgentClaude {
+		native = req.Prefix != nil && req.Prefix.Linear != nil
+	}
 	if req.Prefix != nil && i >= 0 && req.Checkpoint && native {
 		entry := m.Manifest.Entries[i]
 		r, proof := resumer.Resume(ctx, tree.entries[entry.Path], *req.Prefix)

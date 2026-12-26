@@ -116,20 +116,24 @@ func init() {
 
 // Include dialogue and tool state. Content revisions deliberately omit
 // some derived fields, so a revision ID alone cannot authorize reuse.
-func fingerprintMessages(messages []db.Message) ([]byte, error) {
+func fingerprintMessages(messages []db.Message, prefix int) ([]byte, []byte, error) {
 	h := sha256.New()
+	var digest []byte
 	// Gob buffers each Encode. Stream one message at a time to avoid
 	// allocating another transcript-sized buffer for the fingerprint.
 	enc := gob.NewEncoder(h)
 	for i := range messages {
+		if i == prefix && i > 0 {
+			digest = h.Sum(nil)
+		}
 		if err := enc.Encode(&messages[i]); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := enc.Encode(messages[i].DialogueText != nil); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return h.Sum(binary.BigEndian.AppendUint64([]byte{0}, uint64(len(messages)))), nil
+	return h.Sum(binary.BigEndian.AppendUint64([]byte{0}, uint64(len(messages)))), digest, nil
 }
 
 func encodeRevision(ctx context.Context, tx *sql.Tx, p ingest.PreparedSession, previous rawBranch, version string, full []byte) ([]byte, []byte, messagePrefix, error) {
@@ -137,35 +141,26 @@ func encodeRevision(ctx context.Context, tx *sql.Tx, p ingest.PreparedSession, p
 	if parser.HostedAppends(parser.AgentType(p.Session.Agent)) == nil || len(p.Messages) == 0 {
 		return full, nil, prefix, nil
 	}
-	fingerprint, err := fingerprintMessages(p.Messages)
-	if err != nil {
-		return nil, nil, prefix, err
-	}
-	if !previous.Active || previous.Version != version || previous.CapturedSession != previous.Session || len(previous.Session) != len("raw-row-")+64 {
-		return full, fingerprint, prefix, nil
-	}
 	var prior []byte
 	var canMove bool
-	if err = tx.QueryRowContext(ctx, `SELECT message_fingerprint,has_column_privilege('messages','session_id','UPDATE') FROM raw_content_revisions WHERE session_id=$1 AND group_id=$2`, previous.Session, previous.Group).Scan(&prior, &canMove); err != nil {
-		// Row-level security can hide the prior revision. Its fingerprint
-		// is optional, so publish the new revision independently.
-		if errors.Is(err, sql.ErrNoRows) {
-			return full, fingerprint, prefix, nil
+	if previous.Active && previous.Version == version && previous.CapturedSession == previous.Session && len(previous.Session) == len("raw-row-")+64 {
+		if err := tx.QueryRowContext(ctx, `SELECT message_fingerprint,has_column_privilege('messages','session_id','UPDATE') FROM raw_content_revisions WHERE session_id=$1 AND group_id=$2`, previous.Session, previous.Group).Scan(&prior, &canMove); err != nil {
+			// Row-level security can hide the prior revision. Its fingerprint
+			// is optional, so publish the new revision independently.
+			if !errors.Is(err, sql.ErrNoRows) {
+				return nil, nil, prefix, err
+			}
 		}
-		return nil, nil, prefix, err
 	}
-	if len(prior) != len(fingerprint) || prior[0] >= maxDeltaDepth {
-		return full, fingerprint, prefix, nil
+	n := 0
+	if len(prior) == 9+sha256.Size && prior[0] < maxDeltaDepth {
+		n = int(binary.BigEndian.Uint64(prior[1:]))
 	}
-	n := int(binary.BigEndian.Uint64(prior[1:]))
-	if n <= 0 || n >= len(p.Messages) {
-		return full, fingerprint, prefix, nil
-	}
-	digest, err := fingerprintMessages(p.Messages[:n])
+	fingerprint, digest, err := fingerprintMessages(p.Messages, n)
 	if err != nil {
 		return nil, nil, prefix, err
 	}
-	if !bytes.Equal(prior[1:], digest[1:]) {
+	if digest == nil || !bytes.Equal(prior[9:], digest) {
 		return full, fingerprint, prefix, nil
 	}
 	p.Messages = p.Messages[n:]

@@ -384,17 +384,17 @@ func (w *Worker) runPipeline(
 		return "materialize", err
 	}
 	if status != appendHit {
-		parsed, stage, err = w.parseFull(ctx, manifest)
+		parsed, stage, err = w.parseFull(ctx, manifest, status != appendOversized)
 		if err != nil {
 			return stage, err
 		}
 	}
-	// A rejected suffix often starts a run of unsupported tool events.
-	// Skip one generation of speculation for this source.
-	if status == appendRejected {
-		parsed.proof = nil
-	}
+	// A rejected suffix can seed the next generation. An oversized
+	// prefix stays ineligible until its objects change or the cache turns over.
 	next := makeCheckpoint(manifest, lease.ProcessingVersion, parsed)
+	if status == appendOversized {
+		next = &appendCheckpoint{manifest: manifest, version: lease.ProcessingVersion}
+	}
 	parsed.proof = nil
 	if sink, ok := w.Projection.(CheckpointProjection); ok {
 		err = sink.ProjectWithCheckpoint(ctx, lease, manifest, parsed, next.marshal())
@@ -405,14 +405,12 @@ func (w *Worker) runPipeline(
 		return "projection", err
 	}
 	if primaryAppendEntry(manifest) >= 0 || manifest.Manifest.Kind == rawsync.ManifestTombstone {
-		w.appends.mu.Lock()
-		w.appends.last = next
-		w.appends.mu.Unlock()
+		w.appends.store(manifest, next)
 	}
 	return "", nil
 }
 
-func (w *Worker) parseFull(ctx context.Context, manifest rawsync.CanonicalManifest) (parsed ParsedManifest, stage string, resultErr error) {
+func (w *Worker) parseFull(ctx context.Context, manifest rawsync.CanonicalManifest, checkpoint bool) (parsed ParsedManifest, stage string, resultErr error) {
 	var err error
 	var materialized *Materialization
 	if manifest.Manifest.Kind != rawsync.ManifestTombstone {
@@ -438,7 +436,7 @@ func (w *Worker) parseFull(ctx context.Context, manifest rawsync.CanonicalManife
 			}
 		}()
 	}
-	if isolated, ok := w.Parser.(*SubprocessParser); ok && primaryAppendEntry(manifest) >= 0 {
+	if isolated, ok := w.Parser.(*SubprocessParser); ok && checkpoint && primaryAppendEntry(manifest) >= 0 {
 		parsed, err = isolated.parseSnapshot(ctx, manifest, materialized, true)
 	} else {
 		parsed, err = w.Parser.Parse(ctx, manifest, materialized)

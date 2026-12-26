@@ -13,11 +13,16 @@ import (
 
 // HostedAppendProof is private to the isolated parser and its bounded cache.
 type HostedAppendProof struct {
-	HashState  []byte
-	Parent     string
-	Cursor     []byte
-	Ordinal    int
-	Model, Cwd string
+	Linear             *ClaudeLinearCheckpoint
+	HashState          []byte
+	Parent             string
+	Cursor             []byte
+	Ordinal            int
+	Model, Cwd         string
+	Effort, Visible    string
+	Pending, Reasoning *int
+	Usage              []ParsedMessageTokenUsageUpdate
+	ToolUpdates        []ParsedToolCallUpdate
 }
 
 // HostedAppender validates a complete snapshot and merges only proven continuations.
@@ -112,7 +117,7 @@ func eligibleTranscript(r ParseResult) bool {
 
 func joinTranscript(ctx context.Context, base *ParseResult, tail ParseResult, proof HostedAppendProof) bool {
 	s := &base.Session
-	if !eligibleTranscript(*base) || len(tail.Messages) == 0 || proof.Ordinal != len(base.Messages)+len(tail.Messages) {
+	if !eligibleTranscript(*base) || (len(tail.Messages) == 0 && tail.Session.File.Size == 0) || proof.Ordinal != len(base.Messages)+len(tail.Messages) {
 		return false
 	}
 	end := s.EndedAt
@@ -133,4 +138,13 @@ func joinTranscript(ctx context.Context, base *ParseResult, tail ParseResult, pr
 	s.File.Hash = tail.Session.File.Hash
 	base.Messages = append(base.Messages, tail.Messages...)
 	return true
+}
+
+// RefreshHostedProof discards one-shot corrections and saves the new usage targets.
+func RefreshHostedProof(agent AgentType, p *HostedAppendProof, r ParseResult) {
+	if agent == AgentCodex {
+		p.Usage = nil
+		p.ToolUpdates = nil
+		codexTargets(p, r.Messages)
+	}
 }

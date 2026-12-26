@@ -10,8 +10,8 @@ import (
 
 type piAppend struct{ singleTranscript }
 
-// Only a linear V2 transcript has a single visible parent and no hidden
-// metadata rows whose model, effort or lineage would need replay.
+// Pi links entries through metadata and tool results. The visible tree
+// bypasses these entries, so its last parent differs from the raw leaf.
 func (piAppend) Check(ctx context.Context, path string, r ParseResult, _ *HostedAppendProof) *HostedAppendProof {
 	if !eligibleTranscript(r) {
 		return nil
@@ -28,33 +28,49 @@ func (piAppend) Check(ctx context.Context, path string, r ParseResult, _ *Hosted
 	if header.Get("type").Str != "session" || header.Get("id").Str == "" || header.Get("parentSession").Exists() {
 		return nil
 	}
-	p := &HostedAppendProof{Cwd: r.Session.Cwd}
+	p := &HostedAppendProof{Cwd: r.Session.Cwd, Ordinal: len(r.Messages)}
+	byID := map[string]*ParsedMessage{}
+	for i := range r.Messages {
+		m := &r.Messages[i]
+		id, _, ok := strings.Cut(m.SourceUUID, "@")
+		if !ok || id == "" {
+			return nil
+		}
+		byID[id] = m
+	}
 	for scan.Scan() {
-		if ctx.Err() != nil || p.Ordinal >= len(r.Messages) {
+		if ctx.Err() != nil || !gjson.ValidBytes(scan.Bytes()) {
 			return nil
 		}
 		row := gjson.ParseBytes(scan.Bytes())
-		m := r.Messages[p.Ordinal]
 		id := row.Get("id").Str
-		if !piContinuation(row, p.Parent) || m.SourceUUID != id+"@"+timeutil.Format(m.Timestamp) || m.Timestamp.IsZero() {
+		if id == "" || strings.Contains(id, "@") || row.Get("parentId").Str != p.Parent {
 			return nil
 		}
-		if m.Role == RoleAssistant && m.Model != "" {
-			p.Model = m.Model
-		}
 		p.Parent = id
-		p.Ordinal++
+		if piMetadata(row, p) {
+			continue
+		}
+		switch row.Get("type").Str {
+		case "message", "compaction":
+			if role := row.Get("message.role").Str; row.Get("type").Str == "message" && role != "assistant" && role != "user" && role != "bashExecution" {
+				continue
+			}
+			m, ok := byID[id]
+			if !ok {
+				p.Visible = ""
+				continue
+			}
+			if m.Role == RoleAssistant && m.Model != "" {
+				p.Model = m.Model
+			}
+			p.Visible = m.SourceUUID
+		}
 	}
-	if p.Ordinal != len(r.Messages) || r.Session.File.Hash == "" {
+	if p.Visible == "" || r.Session.File.Hash == "" {
 		return nil
 	}
 	return scan.finish(p, &r.Session.File)
-}
-
-func piContinuation(row gjson.Result, parent string) bool {
-	role := row.Get("message.role").Str
-	id := row.Get("id").Str
-	return gjson.Valid(row.Raw) && row.Get("type").Str == "message" && id != "" && !strings.Contains(id, "@") && row.Get("parentId").Str == parent && (role == "assistant" || role == "user")
 }
 
 func (piAppend) Resume(ctx context.Context, path string, p HostedAppendProof) (ParseResult, *HostedAppendProof) {
@@ -64,15 +80,36 @@ func (piAppend) Resume(ctx context.Context, path string, p HostedAppendProof) (P
 		return r, nil
 	}
 	defer scan.file.Close()
+	if p.Visible == "" {
+		return r, nil
+	}
 	for scan.Scan() {
 		line := scan.Text()
 		row := gjson.Parse(line)
-		if ctx.Err() != nil || !piContinuation(row, p.Parent) {
+		id := row.Get("id").Str
+		if ctx.Err() != nil || !gjson.Valid(line) || id == "" || strings.Contains(id, "@") || row.Get("parentId").Str != p.Parent {
 			return r, nil
 		}
-		id := row.Get("id").Str
+		p.Parent = id
+		if piMetadata(row, &p) {
+			continue
+		}
+		if row.Get("type").Str != "message" {
+			return r, nil
+		}
 		role := row.Get("message.role").Str
-		rows := parsePiConversation(ctx, line, role, p.Ordinal, &p.Model, "", id, p.Parent, p.Cwd)
+		var rows []ParsedMessage
+		switch role {
+		case "toolResult":
+			if row.Get("message.toolCallId").Str == "" {
+				return r, nil
+			}
+			rows = []ParsedMessage{*parsePiToolResultMessage(line, p.Ordinal, id, p.Visible)}
+		case "user", "assistant":
+			rows = parsePiConversation(ctx, line, role, p.Ordinal, &p.Model, p.Effort, id, p.Visible, p.Cwd)
+		default:
+			return r, nil
+		}
 		if len(rows) != 1 {
 			return r, nil
 		}
@@ -83,15 +120,17 @@ func (piAppend) Resume(ctx context.Context, path string, p HostedAppendProof) (P
 			}
 			r.Session.UserMessageCount++
 		}
-		if m.Timestamp.IsZero() || m.SourceUUID != id || m.HasToolUse || len(m.ToolResults) > 0 {
+		if m.Timestamp.IsZero() || m.SourceUUID != id {
 			return r, nil
 		}
 		m.SourceUUID += "@" + timeutil.Format(m.Timestamp)
 		r.Messages = append(r.Messages, m)
-		p.Parent = id
+		if role != "toolResult" {
+			p.Visible = m.SourceUUID
+		}
 		p.Ordinal++
 	}
-	if len(r.Messages) == 0 {
+	if scan.info.Size() == 0 {
 		return r, nil
 	}
 	return r, scan.finish(&p, &r.Session.File)
@@ -99,18 +138,31 @@ func (piAppend) Resume(ctx context.Context, path string, p HostedAppendProof) (P
 
 func (piAppend) Join(ctx context.Context, base *ParseResult, tail ParseResult, p HostedAppendProof) bool {
 	seen := map[string]bool{}
-	parent := ""
 	for _, set := range [][]ParsedMessage{base.Messages, tail.Messages} {
-		for i, m := range set {
+		for _, m := range set {
 			id, _, ok := strings.Cut(m.SourceUUID, "@")
-			rawParent, _, _ := strings.Cut(parent, "@")
-			if !ok || seen[id] || m.SourceParentUUID != parent && m.SourceParentUUID != rawParent {
+			if !ok || seen[id] {
 				return false
 			}
 			seen[id] = true
-			set[i].SourceParentUUID = parent
-			parent = m.SourceUUID
 		}
 	}
 	return joinTranscript(ctx, base, tail, p)
+}
+
+func piMetadata(row gjson.Result, p *HostedAppendProof) bool {
+	switch row.Get("type").Str {
+	case "model_change":
+		if model := row.Get("modelId").Str; model != "" {
+			p.Model = model
+		}
+	case "thinking_level_change":
+		if level := row.Get("thinkingLevel").Str; level != "" {
+			p.Effort = level
+		}
+	case "custom":
+	default:
+		return false
+	}
+	return true
 }

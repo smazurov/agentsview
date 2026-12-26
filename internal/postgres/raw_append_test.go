@@ -41,7 +41,7 @@ func TestFingerprintAcrossProcesses(t *testing.T) {
 		if mode == "other-first" {
 			require.NoError(t, gob.NewEncoder(io.Discard).Encode(struct{ Other string }{"other"}))
 		}
-		digest, err := fingerprintMessages([]db.Message{{Content: "sample", ToolCalls: []db.ToolCall{{ToolName: "read"}}}})
+		digest, _, err := fingerprintMessages([]db.Message{{Content: "sample", ToolCalls: []db.ToolCall{{ToolName: "read"}}}}, 0)
 		require.NoError(t, err)
 		fmt.Printf("%x\n", digest)
 		return
@@ -54,4 +54,13 @@ func TestFingerprintAcrossProcesses(t *testing.T) {
 		return string(output)
 	}
 	require.Equal(t, run("first"), run("other-first"))
+}
+
+func TestFingerprintPrefix(t *testing.T) {
+	messages := []db.Message{{Content: "first"}, {Content: "second"}}
+	prior, _, err := fingerprintMessages(messages[:1], 0)
+	require.NoError(t, err)
+	_, prefix, err := fingerprintMessages(messages, 1)
+	require.NoError(t, err)
+	require.Equal(t, prior[9:], prefix)
 }

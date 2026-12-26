@@ -21,8 +21,9 @@ const checkpointWireLimit = 64 << 20
 
 // The hot entry avoids reading the durable checkpoint on each append.
 type appendCache struct {
-	mu   sync.Mutex
-	last *appendCheckpoint
+	mu    sync.Mutex
+	last  *appendCheckpoint
+	older []*appendCheckpoint
 }
 type appendCheckpoint struct {
 	manifest rawsync.CanonicalManifest
@@ -40,6 +41,9 @@ func primaryAppendEntry(m rawsync.CanonicalManifest) int {
 		// Project-level siblings can change fork lineage even if the
 		// sibling itself is unchanged.
 		if strings.HasSuffix(e.Path, ".jsonl") {
+			if m.Manifest.Provider == parser.AgentCodex && (e.Path == parser.CodexSessionIndexFilename || strings.HasSuffix(e.Path, "/"+parser.CodexSessionIndexFilename)) {
+				continue
+			}
 			if !parser.HostedAppends(m.Manifest.Provider).AcceptSource(SourceKeyEndsWithEntry(m.Manifest.SourceKey, e.Path), len(m.Manifest.Entries)) {
 				return -1
 			}
@@ -77,6 +81,9 @@ func (c *appendCheckpoint) suffix(m rawsync.CanonicalManifest, version string, l
 		}
 	}
 	old, e := a.Entries[i], b.Entries[i]
+	if b.Provider == parser.AgentCodex && e.ModTimeNS < old.ModTimeNS {
+		return rawsync.CanonicalManifest{}, false
+	}
 	if e.Length <= old.Length || len(e.Objects) <= len(old.Objects) || !slices.Equal(e.Objects[:len(old.Objects)], old.Objects) {
 		return rawsync.CanonicalManifest{}, false
 	}
@@ -91,6 +98,48 @@ func (c *appendCache) load() *appendCheckpoint {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.last
+}
+
+func sameAppendSource(a, b rawsync.CanonicalManifest) bool {
+	x, y := a.Manifest, b.Manifest
+	return a.Identity == b.Identity && x.Provider == y.Provider && x.ConfiguredRootID == y.ConfiguredRootID && x.SourceKey == y.SourceKey
+}
+
+func (c *appendCache) lookup(m rawsync.CanonicalManifest) *appendCheckpoint {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.last != nil && sameAppendSource(c.last.manifest, m) {
+		return c.last
+	}
+	for _, entry := range c.older {
+		if sameAppendSource(entry.manifest, m) {
+			return entry
+		}
+	}
+	return nil
+}
+
+// Multiple active sources share the original compressed byte budget.
+// Limit the number of manifests separately, including oversized markers.
+func (c *appendCache) store(m rawsync.CanonicalManifest, next *appendCheckpoint) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	remaining := 16 << 20
+	if next != nil {
+		remaining -= len(next.data)
+	}
+	var keep []*appendCheckpoint
+	for _, entry := range append([]*appendCheckpoint{c.last}, c.older...) {
+		if entry == nil || sameAppendSource(entry.manifest, m) || len(entry.data) > remaining {
+			continue
+		}
+		keep = append(keep, entry)
+		remaining -= len(entry.data)
+		if len(keep) == 3 {
+			break
+		}
+	}
+	c.last, c.older = next, keep
 }
 
 type checkpointBuffer struct{ bytes.Buffer }
@@ -117,7 +166,13 @@ func makeCheckpoint(m rawsync.CanonicalManifest, version string, p ParsedManifes
 	var b checkpointBuffer
 	z, _ := flate.NewWriter(&b, flate.BestSpeed)
 	err := encodeParserOutcome(&parserOutputWriter{dst: z, remaining: checkpointWireLimit}, p)
-	if closeErr := z.Close(); err != nil || closeErr != nil {
+	closeErr := z.Close()
+	if errors.Is(err, ErrSizeLimit) || errors.Is(closeErr, ErrSizeLimit) {
+		// Remember only the manifest. An append keeps the incompressible
+		// prefix, so retrying compression on each revision wastes CPU.
+		return &appendCheckpoint{manifest: m, version: version}
+	}
+	if err != nil || closeErr != nil {
 		return nil
 	}
 	return &appendCheckpoint{m, version, *p.proof, b.Bytes()}
@@ -129,6 +184,7 @@ const (
 	appendMiss appendStatus = iota
 	appendHit
 	appendRejected
+	appendOversized
 )
 
 func (w *Worker) tryAppend(ctx context.Context, m rawsync.CanonicalManifest, version string) (ParsedManifest, appendStatus, error) {
@@ -137,8 +193,11 @@ func (w *Worker) tryAppend(ctx context.Context, m rawsync.CanonicalManifest, ver
 	if !ok || !standard || primaryAppendEntry(m) < 0 {
 		return ParsedManifest{}, appendMiss, nil
 	}
-	c := w.appends.load()
+	c := w.appends.lookup(m)
 	tail, match := c.suffix(m, version, mat.MaxTotalBytes)
+	if match && c.data == nil {
+		return ParsedManifest{}, appendOversized, nil
+	}
 	if !match {
 		if sink, ok := w.Projection.(CheckpointProjection); ok {
 			data, err := sink.LoadAppendCheckpoint(ctx, m)
@@ -173,6 +232,7 @@ func (w *Worker) tryAppend(ctx context.Context, m rawsync.CanonicalManifest, ver
 		return ParsedManifest{}, appendRejected, ctx.Err()
 	}
 	base.proof = delta.proof
+	parser.RefreshHostedProof(m.Manifest.Provider, base.proof, base.Outcome.Results[0].Result)
 	return base, appendHit, nil
 }
 
@@ -183,7 +243,10 @@ type CheckpointProjection interface {
 	ProjectWithCheckpoint(context.Context, JobLease, rawsync.CanonicalManifest, ParsedManifest, []byte) error
 }
 
+const checkpointFormat = 2
+
 type checkpointHeader struct {
+	Format     int
 	Version    string
 	ManifestID string
 	Manifest   []byte
@@ -194,10 +257,10 @@ type checkpointHeader struct {
 const MaxCheckpointBytes = 18 << 20
 
 func (c *appendCheckpoint) marshal() []byte {
-	if c == nil {
+	if c == nil || c.data == nil {
 		return nil
 	}
-	header, err := json.Marshal(checkpointHeader{c.version, c.manifest.ManifestID, c.manifest.CanonicalJSON, c.proof})
+	header, err := json.Marshal(checkpointHeader{checkpointFormat, c.version, c.manifest.ManifestID, c.manifest.CanonicalJSON, c.proof})
 	if err != nil || len(header)+len(c.data)+36 > MaxCheckpointBytes {
 		return nil
 	}
@@ -219,7 +282,7 @@ func restoreCheckpoint(b []byte, id rawsync.AuthIdentity) *appendCheckpoint {
 		return nil
 	}
 	var h checkpointHeader
-	if json.Unmarshal(b[36:36+n], &h) != nil || !boundedProof(&h.Proof) {
+	if json.Unmarshal(b[36:36+n], &h) != nil || h.Format != checkpointFormat || !boundedProof(&h.Proof) {
 		return nil
 	}
 	m, err := rawsync.ParseCanonicalManifest(id, h.ManifestID, h.Manifest, rawsync.DefaultManifestLimits())

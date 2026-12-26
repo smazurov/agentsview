@@ -36,20 +36,20 @@ func TestHostedResumeRejectsUnverifiedRecords(t *testing.T) {
 	}{
 		{AgentCodex, testjsonl.CodexMsgJSON("user", "next", stamp), []string{
 			`{"type":"session_meta","payload":{"id":"other"}}`,
-			`{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":12}}}}`,
+			`{"type":"event_msg","payload":{"type":"thread_rolled_back"}}`,
 			`{"type":"response_item","payload":{"type":"function_call","role":"assistant"}}`,
 		}},
 		{AgentPi, pi, []string{
 			strings.Replace(pi, `"parentId":"a"`, `"parentId":"other"`, 1),
 			strings.Replace(pi, "user", "toolResult", 1),
 			strings.Replace(pi, stamp, "invalid", 1),
-			`{"type":"model_change","modelId":"test","parentId":"a","id":"c"}`,
+			`{"type":"session_info","name":"renamed","parentId":"b","id":"c"}`,
 			`{"type":"message","id":"c","parentId":"a","timestamp":"2026-01-01T00:00:03Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"read","id":"call","arguments":{}}]}}`,
 		}},
 	} {
 		t.Run(string(tc.agent), func(t *testing.T) {
 			adapter := HostedAppends(tc.agent).(HostedResumer)
-			p := HostedAppendProof{HashState: hashState, Cursor: cursor, Parent: "a", Ordinal: 1}
+			p := HostedAppendProof{HashState: hashState, Cursor: cursor, Parent: "a", Visible: "a@1", Ordinal: 1}
 			path := hostedFixture(t, tc.valid+"\n")
 			_, proof := adapter.Resume(t.Context(), path, p)
 			require.NotNil(t, proof)
