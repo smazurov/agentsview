@@ -233,7 +233,7 @@ func (s *RawProjectionStore) ProjectWithCheckpoint(ctx context.Context, lease ra
 			// revision unchanged.
 			signalSession = prepared.Session
 			var currentAutomated bool
-			err = tx.QueryRowContext(ctx, `SELECT is_automated FROM sessions WHERE id=$1`, previous.CapturedSession).Scan(&currentAutomated)
+			err = tx.QueryRowContext(ctx, `SELECT is_automated FROM sessions WHERE id=(`+rawPhysicalSQL+`)`, previous.CapturedSession).Scan(&currentAutomated)
 			if err == nil {
 				signalSession.IsAutomated = currentAutomated
 			} else if errors.Is(err, sql.ErrNoRows) {
@@ -267,7 +267,7 @@ func (s *RawProjectionStore) ProjectWithCheckpoint(ctx context.Context, lease ra
 		if err != nil {
 			return err
 		}
-		sessionID := "raw-row-" + rawDigest("row-v1", group, revision)
+		sessionID := rawRevisionID(group, revision)
 		branchID := rawDigest("branch-v1", group, source)
 		payload, err := encodeRawPayload(prepared)
 		if err != nil {
@@ -521,7 +521,7 @@ func syncRawRelationshipProvenance(
 		     relationship_inferred=$3,
 		     relationship_type=CASE WHEN $3 THEN relationship_type ELSE $4 END,
 		     updated_at=NOW()
-		 WHERE id=$1
+		 WHERE id=(`+rawPhysicalSQL+`)
 		   AND (parser_relationship_type IS DISTINCT FROM $2
 		        OR relationship_inferred IS DISTINCT FROM $3
 		        OR (NOT $3 AND relationship_type IS DISTINCT FROM $4))`,
@@ -591,17 +591,20 @@ func loadRawPayloadBytes(ctx context.Context, tx *sql.Tx, id string, payload []b
 	return p, nil
 }
 
-func rawPhysicalExists(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
-	var kind string
-	err := tx.QueryRowContext(ctx, `SELECT provenance_kind FROM sessions WHERE id=$1`, id).Scan(&kind)
+func rawPhysicalRevision(ctx context.Context, tx *sql.Tx, id, group string) (string, error) {
+	var kind, owner, revision string
+	err := tx.QueryRowContext(ctx, `SELECT provenance_kind,raw_group_id,raw_content_revision FROM sessions WHERE id=$1`, id).Scan(&kind, &owner, &revision)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return "", nil
 	}
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	if kind != "raw" {
-		return false, errors.New("raw physical identity conflicts with legacy proof")
+		return "", errors.New("raw physical identity conflicts with legacy proof")
 	}
-	return true, nil
+	if owner != group || revision == "" {
+		return "", errors.New("inconsistent raw physical identity")
+	}
+	return revision, nil
 }

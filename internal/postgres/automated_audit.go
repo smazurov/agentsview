@@ -95,9 +95,9 @@ func refreshHostedRawSignalsPG(ctx context.Context, tx *sql.Tx, changedIDs []str
 		return nil
 	}
 	rows, err := tx.QueryContext(ctx,
-		`SELECT s.id, s.is_automated
+		`SELECT r.session_id, s.is_automated
 		 FROM sessions s
-		 JOIN raw_content_revisions r ON r.session_id = s.id
+		 JOIN raw_content_revisions r ON r.group_id=s.raw_group_id AND r.content_revision=s.raw_content_revision
 		 WHERE s.id = ANY($1)
 		   AND s.provenance_kind = 'raw'
 		   AND NOT s.prompt_evidence_discarded

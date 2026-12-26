@@ -69,6 +69,7 @@ func TestHostedAppendPublication(t *testing.T) {
 		}
 		sidecar := add(strings.Repeat("z", size))
 		parent := ""
+		var history []string
 		run := func(capture string, refs []rawsync.ObjectRef, expected int64) string {
 			t.Helper()
 			m := rawCustodyManifest(capture, parent, rawIngestCapturedAt(), refs...)
@@ -97,6 +98,9 @@ func TestHostedAppendPublication(t *testing.T) {
 			require.Equal(t, expected, store.copied)
 			var id string
 			require.NoError(t, f.runtime.QueryRowContext(ctx, `SELECT id FROM sessions WHERE provenance_kind='raw'`).Scan(&id))
+			var retained string
+			require.NoError(t, f.runtime.QueryRowContext(ctx, `SELECT captured_session_id FROM raw_session_branches WHERE active`).Scan(&retained))
+			history = append(history, retained)
 			return id
 		}
 		first := run("initial", []rawsync.ObjectRef{a}, a.Length+int64(count)*sidecar.Length)
@@ -110,21 +114,25 @@ func TestHostedAppendPublication(t *testing.T) {
 			expected = run("append", []rawsync.ObjectRef{a, b}, a.Length+b.Length+int64(count)*sidecar.Length)
 			continue
 		}
-		_, err = f.admin.ExecContext(ctx, `CREATE FUNCTION reject_prefix() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.ordinal<2 THEN RAISE EXCEPTION 'prefix rewritten'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_prefix BEFORE INSERT ON messages FOR EACH ROW EXECUTE FUNCTION reject_prefix()`)
+		_, err = f.admin.ExecContext(ctx, `CREATE FUNCTION reject_prefix() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF TG_OP='DELETE' OR NEW.ordinal<2 THEN RAISE EXCEPTION 'prefix rewritten'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_prefix BEFORE INSERT OR UPDATE OR DELETE ON messages FOR EACH ROW EXECUTE FUNCTION reject_prefix()`)
 		require.NoError(t, err)
 		second := run("append", []rawsync.ObjectRef{a, b}, b.Length)
-		require.Equal(t, expected, second, "full and resumed parses must publish the same immutable revision")
+		require.Equal(t, expected, history[1], "full and resumed parses must publish the same immutable revision")
 		third := run("again", []rawsync.ObjectRef{a, b, c}, c.Length)
+		require.Equal(t, first, second)
+		require.Equal(t, second, third)
 		_, err = f.admin.ExecContext(ctx, `DROP TRIGGER reject_prefix ON messages`)
 		require.NoError(t, err)
+		require.NoError(t, f.sink.SetPin(ctx, "demo", 3, true, "appended turn"))
 		pins, err := f.sink.pinReferencePage(ctx, third, "")
 		require.NoError(t, err)
-		require.Len(t, pins, 1)
+		require.Len(t, pins, 2)
+		require.False(t, pins[1].Unresolved)
 		require.False(t, pins[0].Unresolved)
 		tx, err := f.runtime.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer tx.Rollback()
-		for i, id := range []string{first, second, third} {
+		for i, id := range history {
 			var data []byte
 			require.NoError(t, tx.QueryRowContext(ctx, `SELECT payload FROM raw_content_revisions WHERE session_id=$1`, id).Scan(&data))
 			require.Equal(t, i > 0, bytes.HasPrefix(data, []byte(deltaMarker)))

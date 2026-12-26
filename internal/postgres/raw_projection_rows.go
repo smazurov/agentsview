@@ -1,11 +1,9 @@
 package postgres
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"reflect"
-	"slices"
 	"strings"
 	"time"
 
@@ -19,7 +17,7 @@ const (
 	rawSourceProofDeleteSQL = `DELETE FROM session_sources WHERE source_id=$1`
 	rawSourceProofAttachSQL = `UPDATE session_sources p SET physical_session_id=b.session_id FROM raw_session_branches b WHERE b.branch_id=p.branch_id AND b.active AND b.session_id=$1`
 	rawSourceProofDetachSQL = `UPDATE session_sources SET physical_session_id=NULL WHERE physical_session_id=$1`
-	rawGroupContentsSQL     = `SELECT id,raw_content_revision FROM sessions WHERE raw_group_id=$1 AND raw_group_id<>'' UNION SELECT session_id,content_revision FROM raw_session_branches WHERE group_id=$1 AND active ORDER BY 1`
+	rawGroupContentsSQL     = `SELECT id,raw_content_revision FROM sessions s WHERE raw_group_id=$1 AND raw_group_id<>'' AND NOT EXISTS(SELECT 1 FROM raw_session_branches b WHERE b.group_id=$1 AND b.active AND b.session_id=s.id) UNION SELECT session_id,content_revision FROM raw_session_branches WHERE group_id=$1 AND active ORDER BY 1`
 )
 
 func rawGroupHasStaleFriction(
@@ -41,7 +39,7 @@ func rawGroupHasStaleFriction(
 // syncSelectedRawPRLinks refreshes materialized revisions selected by active
 // branches, including longer retained captures whose source has departed.
 func syncSelectedRawPRLinks(ctx context.Context, tx *sql.Tx, group string, dialogueChanges []string) (bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT b.session_id,s.data_version FROM raw_session_branches b JOIN sessions s ON s.id=b.session_id WHERE b.group_id=$1 AND b.active AND (s.data_version<$2 OR b.session_id=ANY($3::text[]))`, group, db.CurrentMirrorDataVersion(), dialogueChanges)
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT b.session_id,s.data_version FROM raw_session_branches b JOIN sessions s ON s.id=b.session_id WHERE b.group_id=$1 AND b.active AND (s.data_version<$2 OR EXISTS(SELECT 1 FROM raw_content_revisions r WHERE r.group_id=b.group_id AND r.content_revision=b.content_revision AND r.session_id=ANY($3::text[])))`, group, db.CurrentMirrorDataVersion(), dialogueChanges)
 	if err != nil {
 		return false, err
 	}
@@ -65,7 +63,7 @@ func syncSelectedRawPRLinks(ctx context.Context, tx *sql.Tx, group string, dialo
 	}
 	changed := false
 	for _, id := range ids {
-		payload, err := loadRawPayload(ctx, tx, id)
+		payload, err := loadCurrentRawPayload(ctx, tx, id)
 		if err != nil {
 			return false, err
 		}
@@ -128,6 +126,15 @@ func (s *RawProjectionStore) materializeGroup(ctx context.Context, tx *sql.Tx, g
 }
 
 func (s *RawProjectionStore) materializeGroupWithPrefixes(ctx context.Context, tx *sql.Tx, group string, fresh map[string][]byte, prefixes map[string]messagePrefix) ([]rawEmbeddingChange, error) {
+	if len(prefixes) > 0 {
+		change, err := s.tryRawAppend(ctx, tx, group, fresh, prefixes)
+		if err != nil {
+			return nil, err
+		}
+		if change != nil {
+			return []rawEmbeddingChange{*change}, nil
+		}
+	}
 	if err := reconcileRawPrefixes(ctx, tx, group); err != nil {
 		return nil, err
 	}
@@ -166,44 +173,45 @@ func (s *RawProjectionStore) materializeGroupWithPrefixes(ctx context.Context, t
 	if err != nil {
 		return nil, err
 	}
-	// Publish the successor before retiring its predecessor. Other
-	// cohorts can still select the old revision, so never move shared rows.
-	if len(prefixes) > 0 {
-		slices.SortStableFunc(contents, func(a, b content) int { return cmp.Compare(prefixes[b.id].count, prefixes[a.id].count) })
-	}
 	for _, c := range contents {
-		exists, err := rawPhysicalExists(ctx, tx, c.id)
+		current, err := rawPhysicalRevision(ctx, tx, c.id, group)
 		if err != nil {
 			return nil, err
 		}
 		members := cohorts[c.id]
-		action := "reconcile"
-		if len(members) == 0 {
-			if !exists {
-				continue
-			}
+		if len(members) > 0 {
+			c.revision = members[0].Revision
+		}
+		// A rewind can select the original key after its rows advanced in place.
+		exists := current != ""
+		if exists && (len(members) == 0 || current != c.revision) {
 			if _, err = tx.ExecContext(ctx, rawSourceProofDetachSQL, c.id); err != nil {
 				return nil, err
 			}
 			if _, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE id=$1`, c.id); err != nil {
 				return nil, err
 			}
+			exists = false
+		}
+		action := "reconcile"
+		if len(members) == 0 {
+			if current == "" {
+				continue
+			}
 			action = "remove"
+			c.revision = current
 		} else {
 			if !exists {
 				// Prefix reconciliation may select a retained revision instead of
 				// the new capture. Reuse only the selected, freshly inserted row.
-				encoded := fresh[c.id]
-				delete(fresh, c.id)
-				payload, err := loadRawPayloadBytes(ctx, tx, c.id, encoded)
+				retained := rawRevisionID(group, c.revision)
+				encoded := fresh[retained]
+				delete(fresh, retained)
+				payload, err := loadRawPayloadBytes(ctx, tx, retained, encoded)
 				if err != nil {
 					return nil, err
 				}
-				prefix := prefixes[c.id]
-				if len(cohorts[prefix.id]) != 0 {
-					prefix = messagePrefix{}
-				}
-				if err = s.writePayloadWithPrefix(ctx, tx, c.id, group, c.revision, payload, prefix); err != nil {
+				if err = s.writePayloadWithPrefix(ctx, tx, retained, group, c.revision, payload, messagePrefix{id: c.id}); err != nil {
 					return nil, err
 				}
 			} else if err = s.refreshStaleRawFriction(
@@ -237,7 +245,7 @@ func (s *RawProjectionStore) refreshStaleRawFriction(
 	if storedVersion == friction.RulesVersion || storedVersion == friction.SkippedRulesVersion {
 		return nil
 	}
-	p, err := loadRawPayload(ctx, tx, id)
+	p, err := loadCurrentRawPayload(ctx, tx, id)
 	if err != nil {
 		return err
 	}
@@ -305,12 +313,12 @@ func syncRawDialogue(ctx context.Context, tx *sql.Tx, id string, messages []db.M
 ), updated AS (
  UPDATE messages AS m SET dialogue_text=i.materialized, dialogue_is_content=COALESCE(i.is_content,FALSE)
  FROM messages cur LEFT JOIN input i ON i.ordinal=cur.ordinal
- WHERE cur.session_id=$1 AND m.session_id=$1 AND m.ordinal=cur.ordinal
+ WHERE cur.session_id=(`+rawPhysicalSQL+`) AND m.session_id=cur.session_id AND m.ordinal=cur.ordinal
   AND (m.dialogue_text IS DISTINCT FROM i.materialized OR m.dialogue_is_content IS DISTINCT FROM COALESCE(i.is_content,FALSE))
  RETURNING 1
 ), versioned AS (
  UPDATE sessions SET data_version=$4
- WHERE id=$1 AND data_version<$4 AND EXISTS(SELECT 1 FROM updated)
+ WHERE id=(`+rawPhysicalSQL+`) AND data_version<$4 AND EXISTS(SELECT 1 FROM updated)
 )
 SELECT (SELECT count(*) FROM upserted)+(SELECT count(*) FROM pruned),
  (SELECT count(*) FROM updated)`,
@@ -325,7 +333,11 @@ func (s *RawProjectionStore) writePayload(ctx context.Context, tx *sql.Tx, id, g
 	return s.writePayloadWithPrefix(ctx, tx, id, group, revision, p, messagePrefix{})
 }
 
-func (s *RawProjectionStore) writePayloadWithPrefix(ctx context.Context, tx *sql.Tx, id, group, revision string, p ingest.PreparedSession, prefix messagePrefix) error {
+func (s *RawProjectionStore) writePayloadWithPrefix(ctx context.Context, tx *sql.Tx, retained, group, revision string, p ingest.PreparedSession, prefix messagePrefix) error {
+	id := retained
+	if prefix.id != "" {
+		id = prefix.id
+	}
 	// Capture parser provenance while p.Session.ID still holds the original
 	// identifier (such as agent-*), before replacing it with the hosted row ID.
 	if _, _, ok := p.Session.RelationshipProvenance(); !ok {
@@ -379,29 +391,16 @@ func (s *RawProjectionStore) writePayloadWithPrefix(ctx context.Context, tx *sql
 	}
 	messages := p.Messages
 	if prefix.count > 0 {
-		// Materialized identities are revision-specific. Reassign verified
-		// rows inside the same transaction so the large content stays in PostgreSQL.
-		result, err := tx.ExecContext(ctx, `UPDATE messages SET session_id=$1 WHERE session_id=$2 AND EXISTS (
- SELECT 1 FROM sessions WHERE id=$2 AND raw_group_id=$3 AND provenance_kind='raw' AND data_version=$4
- ) AND (SELECT count(*) FROM messages WHERE session_id=$2)=$5`, id, prefix.id, group, db.CurrentMirrorDataVersion(), prefix.count)
-		if err != nil {
-			return err
-		}
-		n, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n == int64(prefix.count) {
-			messages = messages[prefix.count:]
-		}
+		messages = messages[prefix.count:]
+		p.UsageEvents = p.UsageEvents[prefix.usage:]
 	}
 	if err := bulkInsertMessages(ctx, tx, id, messages); err != nil {
 		return err
 	}
-	if err := bulkInsertToolCalls(ctx, tx, id, p.Messages); err != nil {
+	if err := bulkInsertToolCalls(ctx, tx, id, messages); err != nil {
 		return err
 	}
-	if err := bulkInsertToolResultEvents(ctx, tx, id, p.Messages); err != nil {
+	if err := bulkInsertToolResultEvents(ctx, tx, id, messages); err != nil {
 		return err
 	}
 	if err := bulkInsertUsageEvents(ctx, tx, p.UsageEvents); err != nil {
@@ -423,7 +422,12 @@ func (s *RawProjectionStore) writePayloadWithPrefix(ctx context.Context, tx *sql
 		return err
 	}
 	if !s.options.Content.ArchiveContent.UsageOnly() {
-		if _, err := publishRawRecency(ctx, tx, id, p.Signals); err != nil {
+		if prefix.count > 0 {
+			if _, err := syncRawObservations(ctx, tx, id, p.Signals.ToolObservations); err != nil {
+				return err
+			}
+		}
+		if _, err := publishRawRecency(ctx, tx, retained, p.Signals); err != nil {
 			return err
 		}
 	}

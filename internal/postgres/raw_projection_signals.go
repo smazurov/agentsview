@@ -62,6 +62,13 @@ func publishRawRecency(ctx context.Context, tx *sql.Tx, id string, update db.Ses
 	if _, err = tx.ExecContext(ctx, `UPDATE raw_content_revisions SET recency_state=$2 WHERE session_id=$1`, id, data); err != nil {
 		return false, err
 	}
+	err = tx.QueryRowContext(ctx, rawPhysicalSQL, id).Scan(&id)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
 	result, err := tx.ExecContext(ctx, `UPDATE sessions SET outcome=$2,outcome_confidence=$3,signals_pending_since=$4,health_score=$5,health_grade=$6 WHERE id=$1 AND (outcome,outcome_confidence,signals_pending_since,health_score,health_grade) IS DISTINCT FROM ($2::text,$3::text,$4::text,$5::int,$6::text)`, id, next.Outcome, next.OutcomeConfidence, next.SignalsPendingSince, next.HealthScore, next.HealthGrade)
 	if err != nil {
 		return false, err
@@ -71,23 +78,31 @@ func publishRawRecency(ctx context.Context, tx *sql.Tx, id string, update db.Ses
 		return false, err
 	}
 	if next.ToolObservations != nil && !reflect.DeepEqual(prior.ToolObservations, next.ToolObservations) {
-		observations, err := json.Marshal(next.ToolObservations)
-		if err != nil {
-			return false, err
-		}
-		result, err := tx.ExecContext(ctx, `WITH facts AS (
+		changed, err := syncRawObservations(ctx, tx, id, next.ToolObservations)
+		return count > 0 || changed, err
+	}
+	return count > 0, nil
+}
+
+func syncRawObservations(ctx context.Context, tx *sql.Tx, id string, obs []db.ToolObservation) (bool, error) {
+	if obs == nil {
+		return false, nil
+	}
+	observations, err := json.Marshal(obs)
+	if err != nil {
+		return false, err
+	}
+	result, err := tx.ExecContext(ctx, `WITH facts AS (
  SELECT tc.id, o."Outcome" AS outcome, o."Repeat" AS repeat, o."SequenceEnding" AS ending
  FROM tool_calls tc LEFT JOIN jsonb_to_recordset($2::jsonb) AS o("MessageOrdinal" int,"CallIndex" int,"Outcome" text,"Repeat" text,"SequenceEnding" text)
  ON tc.message_ordinal=o."MessageOrdinal" AND tc.call_index=o."CallIndex" WHERE tc.session_id=$1
 ) UPDATE tool_calls tc SET observed_outcome=f.outcome,observed_repeat=f.repeat,sequence_ending=f.ending FROM facts f WHERE tc.id=f.id AND (tc.observed_outcome,tc.observed_repeat,tc.sequence_ending) IS DISTINCT FROM (f.outcome,f.repeat,f.ending)`, id, observations)
-		if err != nil {
-			return false, err
-		}
-		changed, err := result.RowsAffected()
-		if err != nil {
-			return false, err
-		}
-		count += changed
+	if err != nil {
+		return false, err
 	}
-	return count > 0, nil
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return changed > 0, nil
 }

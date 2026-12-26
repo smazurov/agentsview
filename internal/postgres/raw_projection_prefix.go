@@ -21,6 +21,7 @@ func reconcileRawPrefixes(ctx context.Context, tx *sql.Tx, group string) error {
 	if err != nil {
 		return err
 	}
+	_, sole := soleActiveBranch(branches)
 	payloads := map[string]ingest.PreparedSession{}
 	for _, b := range branches {
 		if b.Active && !overlays.boolean(b.ID, "excluded") {
@@ -68,7 +69,11 @@ func reconcileRawPrefixes(ctx context.Context, tx *sql.Tx, group string) error {
 				break
 			}
 		}
-		if b.Session != selected {
+		// Curation of a sole capture must preserve the physical key used by pins.
+		if sole && rawRevisionID(group, b.Revision) == selected {
+			continue
+		}
+		if b.Session != selected || rawRevisionID(group, b.Revision) != selected {
 			_, err = tx.ExecContext(ctx, `UPDATE raw_session_branches b SET session_id=c.session_id,content_revision=c.content_revision FROM raw_content_revisions c WHERE b.branch_id=$1 AND c.session_id=$2`, b.ID, selected)
 			if err != nil {
 				return err

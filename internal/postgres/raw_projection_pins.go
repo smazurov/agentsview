@@ -36,7 +36,7 @@ func (s *RawProjectionStore) SetPinReturningID(ctx context.Context, alias string
 	if err != nil {
 		return 0, err
 	}
-	payload, err := loadRawPayload(ctx, tx, target.SessionID)
+	payload, err := loadCurrentRawPayload(ctx, tx, target.SessionID)
 	if err != nil {
 		return 0, err
 	}
@@ -199,7 +199,7 @@ func rawEffectivePins(ctx context.Context, tx *sql.Tx, group, id string, members
 	for _, ref := range refs {
 		wanted[ref.Ordinal] = true
 	}
-	payload, err := loadRawPayload(ctx, tx, id)
+	payload, err := loadCurrentRawPayload(ctx, tx, id)
 	if err != nil {
 		return nil, err
 	}

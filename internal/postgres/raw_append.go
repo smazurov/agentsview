@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"reflect"
 	"slices"
 
 	"go.kenn.io/agentsview/internal/config"
@@ -102,14 +103,20 @@ const deltaMarker = "\x00AVD1"
 const maxDeltaDepth = 15
 
 type messagePrefix struct {
-	id    string
-	count int
+	id       string
+	count    int
+	revision string
+	usage    int
 }
 
 // Gob assigns process-global type IDs on first encoding. Register the
 // message graph before request order can influence persisted fingerprints.
 func init() {
-	if err := gob.NewEncoder(io.Discard).Encode(db.Message{}); err != nil {
+	enc := gob.NewEncoder(io.Discard)
+	if err := enc.Encode(db.UsageEvent{}); err != nil {
+		panic(err)
+	}
+	if err := enc.Encode(db.Message{}); err != nil {
 		panic(err)
 	}
 }
@@ -142,9 +149,8 @@ func encodeRevision(ctx context.Context, tx *sql.Tx, p ingest.PreparedSession, p
 		return full, nil, prefix, nil
 	}
 	var prior []byte
-	var canMove bool
-	if previous.Active && previous.Version == version && previous.CapturedSession == previous.Session && len(previous.Session) == len("raw-row-")+64 {
-		if err := tx.QueryRowContext(ctx, `SELECT message_fingerprint,has_column_privilege('messages','session_id','UPDATE') FROM raw_content_revisions WHERE session_id=$1 AND group_id=$2`, previous.Session, previous.Group).Scan(&prior, &canMove); err != nil {
+	if previous.Active && previous.Version == version && previous.CapturedSession == rawRevisionID(previous.Group, previous.Revision) && len(previous.Session) == len("raw-row-")+64 {
+		if err := tx.QueryRowContext(ctx, `SELECT message_fingerprint FROM raw_content_revisions WHERE session_id=$1 AND group_id=$2`, previous.CapturedSession, previous.Group).Scan(&prior); err != nil {
 			// Row-level security can hide the prior revision. Its fingerprint
 			// is optional, so publish the new revision independently.
 			if !errors.Is(err, sql.ErrNoRows) {
@@ -153,14 +159,35 @@ func encodeRevision(ctx context.Context, tx *sql.Tx, p ingest.PreparedSession, p
 		}
 	}
 	n := 0
-	if len(prior) == 9+sha256.Size && prior[0] < maxDeltaDepth {
+	// One depth byte followed by the count and digest of each prefix.
+	const messageEnd = 1 + 8 + sha256.Size
+	const usageEnd = messageEnd + 8 + sha256.Size
+	if len(prior) == usageEnd && prior[0] <= maxDeltaDepth {
 		n = int(binary.BigEndian.Uint64(prior[1:]))
 	}
 	fingerprint, digest, err := fingerprintMessages(p.Messages, n)
 	if err != nil {
 		return nil, nil, prefix, err
 	}
-	if digest == nil || !bytes.Equal(prior[9:], digest) {
+	usageDigest, err := usageFingerprint(p.UsageEvents)
+	if err != nil {
+		return nil, nil, prefix, err
+	}
+	fingerprint = append(binary.BigEndian.AppendUint64(fingerprint, uint64(len(p.UsageEvents))), usageDigest...)
+	if digest == nil || !bytes.Equal(prior[9:messageEnd], digest) {
+		return full, fingerprint, prefix, nil
+	}
+	usage := int(binary.BigEndian.Uint64(prior[messageEnd:]))
+	if usage >= 0 && usage <= len(p.UsageEvents) {
+		d, err := usageFingerprint(p.UsageEvents[:usage])
+		if err != nil {
+			return nil, nil, prefix, err
+		}
+		if bytes.Equal(d, prior[messageEnd+8:]) {
+			prefix = messagePrefix{id: previous.Session, count: n, revision: previous.Revision, usage: usage}
+		}
+	}
+	if prior[0] == maxDeltaDepth {
 		return full, fingerprint, prefix, nil
 	}
 	p.Messages = p.Messages[n:]
@@ -169,11 +196,7 @@ func encodeRevision(ctx context.Context, tx *sql.Tx, p ingest.PreparedSession, p
 		return nil, nil, prefix, err
 	}
 	fingerprint[0] = prior[0] + 1
-	header := binary.BigEndian.AppendUint64([]byte(deltaMarker+previous.Session), uint64(n))
-	// A least-privilege role may update dialogue but not message keys.
-	if canMove {
-		prefix = messagePrefix{previous.Session, n}
-	}
+	header := binary.BigEndian.AppendUint64([]byte(deltaMarker+previous.CapturedSession), uint64(n))
 	return append(header, tail...), fingerprint, prefix, nil
 }
 
@@ -213,4 +236,189 @@ func decodeRevision(ctx context.Context, tx *sql.Tx, id string, data []byte) (in
 		result.Messages = append(result.Messages, parts[i]...)
 	}
 	return result, nil
+}
+
+func usageFingerprint(events []db.UsageEvent) ([]byte, error) {
+	h := sha256.New()
+	enc := gob.NewEncoder(h)
+	for i := range events {
+		// Gob omits pointer fields whose target is zero.
+		if err := enc.Encode([2]bool{events[i].MessageOrdinal != nil, events[i].Cost != nil}); err != nil {
+			return nil, err
+		}
+		if err := enc.Encode(&events[i]); err != nil {
+			return nil, err
+		}
+	}
+	return h.Sum(nil), nil
+}
+
+// A retained revision has a permanent address. Its current materialization
+// can keep the same physical key across verified appends.
+func rawRevisionID(group, revision string) string {
+	return "raw-row-" + rawDigest("row-v1", group, revision)
+}
+
+const rawPhysicalSQL = `SELECT s.id FROM sessions s JOIN raw_content_revisions r
+ ON r.group_id=s.raw_group_id AND r.content_revision=s.raw_content_revision
+ WHERE r.session_id=$1 AND s.raw_group_id<>''`
+
+func currentRawID(ctx context.Context, tx *sql.Tx, id string) (string, error) {
+	var retained string
+	err := tx.QueryRowContext(ctx, `SELECT r.session_id FROM sessions s JOIN raw_content_revisions r
+ ON r.group_id=s.raw_group_id AND r.content_revision=s.raw_content_revision WHERE s.id=$1`, id).Scan(&retained)
+	return retained, err
+}
+
+func loadCurrentRawPayload(ctx context.Context, tx *sql.Tx, id string) (ingest.PreparedSession, error) {
+	retained, err := currentRawID(ctx, tx, id)
+	if err != nil {
+		return ingest.PreparedSession{}, err
+	}
+	return loadRawPayload(ctx, tx, retained)
+}
+
+func soleActiveBranch(branches []rawBranch) (rawBranch, bool) {
+	var active rawBranch
+	for _, b := range branches {
+		if !b.Active {
+			continue
+		}
+		if active.Active {
+			return rawBranch{}, false
+		}
+		active = b
+	}
+	return active, active.Active
+}
+
+// Under the group lock, only a sole, visible capture can advance without
+// recomputing the selection among independent copies.
+func (s *RawProjectionStore) tryRawAppend(ctx context.Context, tx *sql.Tx, group string, fresh map[string][]byte, prefixes map[string]messagePrefix) (*rawEmbeddingChange, error) {
+	branches, err := loadRawBranches(ctx, tx, "group_id", group)
+	if err != nil {
+		return nil, err
+	}
+	b, ok := soleActiveBranch(branches)
+	if !ok {
+		return nil, nil
+	}
+	prefix, ok := prefixes[b.CapturedSession]
+	if !ok || b.CapturedSession != b.Session || fresh[b.Session] == nil {
+		return nil, nil
+	}
+	overlays, err := loadRawOverlays(ctx, tx, group)
+	if err != nil || overlays.boolean(b.ID, "excluded") {
+		return nil, err
+	}
+	var eligible bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM sessions WHERE id=$1 AND raw_group_id=$2 AND raw_content_revision=$3
+ AND provenance_kind='raw' AND data_version=$4
+ AND NOT EXISTS(SELECT 1 FROM sessions WHERE raw_group_id=$2 AND raw_group_id<>'' AND id<>$1)
+ AND (SELECT count(*) FROM messages WHERE session_id=$1)=$5
+ AND (SELECT count(*) FROM usage_events WHERE session_id=$1)=$6)`, prefix.id, group, prefix.revision, db.CurrentMirrorDataVersion(), prefix.count, prefix.usage).Scan(&eligible)
+	if err != nil || !eligible {
+		return nil, err
+	}
+	p, err := loadRawPayloadBytes(ctx, tx, b.Session, fresh[b.Session])
+	if err != nil {
+		return nil, err
+	}
+	// Check every table before deleting anything. A later fallback must
+	// still see the original session, including all its derived facts.
+	var cleanup []string
+	for _, table := range []string{"session_plan_usage", "session_usage_totals", "secret_findings", "friction_findings"} {
+		var present, allowed bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM `+table+` WHERE session_id=$1),has_table_privilege($2,'DELETE')`, prefix.id, table).Scan(&present, &allowed)
+		if err != nil {
+			return nil, err
+		}
+		if present && !allowed {
+			kept, err := retainRawFacts(ctx, tx, table, prefix.id, &p)
+			if err != nil || !kept {
+				return nil, err
+			}
+			continue
+		}
+		if present {
+			cleanup = append(cleanup, table)
+		}
+	}
+	for _, table := range cleanup {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE session_id=$1`, prefix.id); err != nil {
+			return nil, err
+		}
+	}
+	b.Session = prefix.id
+	if err = s.writePayloadWithPrefix(ctx, tx, b.CapturedSession, group, b.Revision, p, prefix); err != nil {
+		return nil, err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE raw_session_branches SET session_id=$1 WHERE branch_id=$2`, b.Session, b.ID); err != nil {
+		return nil, err
+	}
+	if _, err = tx.ExecContext(ctx, rawSourceProofAttachSQL, b.Session); err != nil {
+		return nil, err
+	}
+	if err = s.materializeCuration(ctx, tx, group, b.Session, []rawBranch{b}); err != nil {
+		return nil, err
+	}
+	return &rawEmbeddingChange{session: b.Session, revision: b.Revision, action: "reconcile"}, nil
+}
+
+// The standard role can add facts but cannot delete prior totals or findings.
+// Remove already materialized inputs from the pending insert only after an
+// exact match. Ordered findings can grow at the tail of a transcript.
+func retainRawFacts(ctx context.Context, tx *sql.Tx, table, id string, p *ingest.PreparedSession) (bool, error) {
+	switch table {
+	case "session_plan_usage":
+		old, err := db.ScanSessionPlanUsage(tx.QueryRowContext(ctx, `SELECT `+planUsageColumns+` FROM session_plan_usage WHERE session_id=$1`, id).Scan)
+		if err != nil || !reflect.DeepEqual(old, p.PlanUsage) {
+			return false, err
+		}
+		p.PlanUsage = nil
+	case "session_usage_totals":
+		old, err := db.ScanSessionUsageTotal(tx.QueryRowContext(ctx, `SELECT `+sessionUsageTotalColumns+` FROM session_usage_totals WHERE session_id=$1`, id).Scan)
+		if err != nil {
+			return false, err
+		}
+		a, err := db.SessionUsageTotalFingerprint(old)
+		if err != nil {
+			return false, err
+		}
+		b, err := db.SessionUsageTotalFingerprint(p.SessionTotal)
+		if err != nil || a != b {
+			return false, err
+		}
+		p.SessionTotal = nil
+	case "secret_findings":
+		rows, err := tx.QueryContext(ctx, `SELECT rule_name,confidence,location_kind,message_ordinal,call_index,event_index,
+ match_start,match_end,match_index,redacted_match,rules_version FROM secret_findings WHERE session_id=$1 ORDER BY id`, id)
+		if err != nil {
+			return false, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			if len(p.Findings) == 0 {
+				return false, nil
+			}
+			var f db.SecretFinding
+			if err = rows.Scan(&f.RuleName, &f.Confidence, &f.LocationKind, &f.MessageOrdinal, &f.CallIndex, &f.EventIndex, &f.MatchStart, &f.MatchEnd, &f.MatchIndex, &f.RedactedMatch, &f.RulesVersion); err != nil {
+				return false, err
+			}
+			next := p.Findings[0]
+			next.SessionID = ""
+			next.RedactedMatch = sanitizePG(next.RedactedMatch)
+			if !reflect.DeepEqual(f, next) {
+				return false, nil
+			}
+			p.Findings = p.Findings[1:]
+		}
+		if err = rows.Err(); err != nil {
+			return false, err
+		}
+	default:
+		return false, nil
+	}
+	return true, nil
 }

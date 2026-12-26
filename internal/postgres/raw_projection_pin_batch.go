@@ -87,13 +87,14 @@ func (s *RawProjectionStore) pinReferencePage(ctx context.Context, id, project s
 	slices.Sort(rawIDs)
 	rawIDs = slices.Compact(rawIDs)
 	if len(rawIDs) > 0 {
-		rows, err = tx.QueryContext(ctx, `SELECT session_id,payload FROM raw_content_revisions WHERE session_id=ANY($1)`, rawIDs)
+		rows, err = tx.QueryContext(ctx, `SELECT s.id,r.session_id,r.payload FROM sessions s JOIN raw_content_revisions r ON r.group_id=s.raw_group_id AND r.content_revision=s.raw_content_revision WHERE s.id=ANY($1)`, rawIDs)
 		if err != nil {
 			return nil, err
 		}
 		defer rows.Close()
 		current := map[string]map[int]string{}
 		deltas := map[string][]byte{}
+		retainedIDs := map[string]string{}
 		wanted := map[string]map[int]bool{}
 		for _, p := range pins {
 			if p.MessageKey != "" {
@@ -104,14 +105,15 @@ func (s *RawProjectionStore) pinReferencePage(ctx context.Context, id, project s
 			}
 		}
 		for rows.Next() {
-			var session string
+			var session, retained string
 			var data []byte
-			if err = rows.Scan(&session, &data); err != nil {
+			if err = rows.Scan(&session, &retained, &data); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			if bytes.HasPrefix(data, []byte(deltaMarker)) {
 				deltas[session] = data
+				retainedIDs[session] = retained
 				continue
 			}
 			payload, e := decodeRawPayload(data)
@@ -139,7 +141,7 @@ func (s *RawProjectionStore) pinReferencePage(ctx context.Context, id, project s
 			return nil, err
 		}
 		for session, data := range deltas {
-			payload, e := decodeRevision(ctx, tx, session, data)
+			payload, e := decodeRevision(ctx, tx, retainedIDs[session], data)
 			if e != nil {
 				return nil, e
 			}

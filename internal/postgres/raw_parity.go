@@ -565,9 +565,10 @@ func loadHostedParityCandidates(
 	// reported raw_ids entry resolves unambiguously in the application.
 	rows, err := tx.QueryContext(ctx, `WITH all_active AS (
 		SELECT b.session_id, b.group_id, b.branch_id, b.member_id,
-			b.session_id <> b.captured_session_id AS prefix_folded,
+			b.content_revision <> capture.content_revision AS prefix_folded,
 			p.device_id
 		FROM raw_session_branches b
+        JOIN raw_content_revisions capture ON capture.session_id=b.captured_session_id
 		JOIN raw_source_projections p ON p.source_id = b.source_id
 		WHERE b.active
 			AND NOT COALESCE(`+rawBranchExclusionSQL("b", "")+`, false)

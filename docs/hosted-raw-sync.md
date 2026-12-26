@@ -338,15 +338,38 @@ PostgreSQL compares the entire normalized message prefix before storing an
 append as a reference to an earlier revision plus the new messages. After
 15 such references it writes a self-contained revision. Readers still see
 complete transcripts. Keep all retained revisions together when backing up
-or restoring a tenant. A runtime with UPDATE permission on
-`messages.session_id` can move rows from a retiring revision. With narrower
-permissions or a prefix still used by another session, it inserts the full
-set of visible rows.
+or restoring a tenant. For a single active capture with a verified
+message and usage prefix, the physical session keeps its key. Publication
+inserts new messages, tool calls, results and usage events in the same
+transaction that advances the session revision. Look up the retained
+payload by group and content revision. The physical key can refer to an
+older capture.
 
-Before upgrading, back up the tenant and run
+Multiple active copies, changed prefixes and incompatible processing
+versions use full reconciliation. A tool result arriving in a later capture
+can change an earlier message and force that update to replay. Each
+revision still stores its own dialogue rows, including unchanged ones.
+
+With standard runtime grants, the worker can keep unchanged plan usage
+and session totals and append to an unchanged list of secret findings.
+Changing a previous total (including Claude cost state), plan usage row
+or finding requires DELETE on the corresponding table for in-place
+publication. Without that privilege the worker rebuilds the visible
+session, which can generate as much WAL as a full replay.
+An owner who wants to enable incremental publication for these cases can
+grant the following optional privileges in the tenant schema.
+
+```sql
+GRANT DELETE ON hosted_sessions.session_plan_usage,
+  hosted_sessions.session_usage_totals,
+  hosted_sessions.secret_findings TO hosted_runtime;
+```
+
+Before upgrading, stop all old workers, back up the tenant and run
 `agentsview replica pg hosted-provision provision` with the owner role.
-Upgrade all readers and writers together. Older binaries cannot decode
-referenced revisions. Restore the pre-upgrade backup to roll back to one.
+Upgrade all readers and writers together. Older binaries may read a stale
+revision from the physical key or fail to decode referenced revisions.
+Restore the pre-upgrade backup before rolling back.
 
 Custody can accept files larger than the materialization limit. Those captures
 stay retained, though this worker cannot project them. If a selected generation

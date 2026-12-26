@@ -67,12 +67,16 @@ func (s *RawProjectionStore) SettlePendingSignals(ctx context.Context, limit int
 		if err != nil {
 			return 0, err
 		}
-		p, err := loadRawPayload(ctx, tx, c.id)
+		retained, err := currentRawID(ctx, tx, c.id)
+		if err != nil {
+			return 0, err
+		}
+		p, err := loadRawPayload(ctx, tx, retained)
 		if err != nil {
 			return 0, err
 		}
 		p.Session.IsAutomated = isAutomated
-		updated, err := publishRawRecency(ctx, tx, c.id, ingest.RefreshSignalRecencyAt(p.Session, p.Messages, p.Signals, now))
+		updated, err := publishRawRecency(ctx, tx, retained, ingest.RefreshSignalRecencyAt(p.Session, p.Messages, p.Signals, now))
 		if err != nil {
 			return 0, err
 		}

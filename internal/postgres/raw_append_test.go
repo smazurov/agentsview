@@ -64,3 +64,12 @@ func TestFingerprintPrefix(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, prior[9:], prefix)
 }
+
+func TestFingerprintUsagePresence(t *testing.T) {
+	zero := 0
+	a, err := usageFingerprint([]db.UsageEvent{{}})
+	require.NoError(t, err)
+	b, err := usageFingerprint([]db.UsageEvent{{MessageOrdinal: &zero}})
+	require.NoError(t, err)
+	require.NotEqual(t, a, b)
+}
